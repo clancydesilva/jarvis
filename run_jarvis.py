@@ -1,4 +1,4 @@
-"""CLI entry point for Jarvis."""
+"""CLI entry point for J.A.R.V.I.S."""
 
 from __future__ import annotations
 
@@ -9,12 +9,12 @@ from jarvis.app import run_app
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Jarvis - Floating Gemini pop-up for Windows")
+    parser = argparse.ArgumentParser(description="J.A.R.V.I.S. - Floating AI Quick-View for Windows")
     parser.add_argument(
         "--config",
         type=str,
         default=None,
-        help="Path to custom config.json (default: workspace config.json)",
+        help="Path to custom config.json (default: %%LOCALAPPDATA%%\\Jarvis\\config.json when packaged)",
     )
     parser.add_argument(
         "--hidden",
@@ -24,7 +24,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--smoke-test",
         action="store_true",
-        help="Initialize popup, print geometry diagnostics, and exit cleanly",
+        help="Initialize popup, write geometry diagnostics, and exit cleanly",
+    )
+    parser.add_argument(
+        "--smoke-out",
+        type=str,
+        default=None,
+        help="Optional file path to write smoke-test diagnostics (useful for windowed EXE)",
     )
     parser.add_argument(
         "--debug",
@@ -36,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
         config_path=args.config,
         start_hidden_override=args.hidden,
         smoke_test=args.smoke_test,
+        smoke_out=args.smoke_out,
         debug=args.debug,
     )
 

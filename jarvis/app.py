@@ -1,18 +1,38 @@
-"""Application wiring for Jarvis."""
+"""Application wiring for J.A.R.V.I.S."""
 
 from __future__ import annotations
 
+import ctypes
 import logging
 from pathlib import Path
+import sys
 from typing import Any
 
-from jarvis.config import DEFAULT_CONFIG_PATH, load_config
+from jarvis.config import DEFAULT_CONFIG_PATH, ensure_config_file, load_config
 from jarvis.hotkey import HotkeyManager
 from jarvis.popup import GeminiPopup
+from jarvis.startup_utils import is_startup_enabled, toggle_startup
 from jarvis.tray import TrayController
 from jarvis.win32_utils import enable_dpi_awareness
 
 log = logging.getLogger("jarvis.app")
+
+MUTEX_NAME = "Local\\JarvisDesktopPopupSingleton"
+ERROR_ALREADY_EXISTS = 183
+
+
+def _acquire_single_instance_mutex() -> Any:
+    """Return a Win32 mutex handle if this is the only running instance, else None."""
+    if sys.platform != "win32":
+        return True
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        return True
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return None
+    return handle
 
 
 def configure_logging(*, debug: bool = False) -> None:
@@ -29,12 +49,20 @@ def run_app(
     config_path: Path | str | None = None,
     start_hidden_override: bool = False,
     smoke_test: bool = False,
+    smoke_out: Path | str | None = None,
     debug: bool = False,
 ) -> int:
     configure_logging(debug=debug)
     enable_dpi_awareness()
 
-    cfg_path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    mutex_handle = None
+    if not smoke_test:
+        mutex_handle = _acquire_single_instance_mutex()
+        if mutex_handle is None:
+            log.info("J.A.R.V.I.S. is already running in the system tray.")
+            return 0
+
+    cfg_path = ensure_config_file(config_path if config_path is not None else DEFAULT_CONFIG_PATH)
     cfg: dict[str, Any] = load_config(cfg_path)
     if start_hidden_override:
         cfg.setdefault("window", {})["start_hidden"] = True
@@ -43,7 +71,7 @@ def run_app(
     tray: TrayController | None = None
 
     def _quit_all() -> None:
-        log.info("Shutting down Jarvis...")
+        log.info("Shutting down J.A.R.V.I.S....")
         if hotkey_mgr is not None:
             hotkey_mgr.stop()
         if tray is not None:
@@ -73,6 +101,7 @@ def run_app(
         cfg,
         config_path=cfg_path,
         smoke_test=smoke_test,
+        smoke_out=smoke_out,
         on_ready=_on_popup_ready if not smoke_test else None,
     )
 
@@ -97,6 +126,8 @@ def run_app(
             on_new_chat=popup.new_chat,
             on_reload=popup.reload,
             on_reset_position=popup.reset_position,
+            on_toggle_startup=lambda: toggle_startup(cfg_path),
+            is_startup_cb=is_startup_enabled,
             on_quit=_quit_all,
         )
         tray.start()
@@ -108,5 +139,10 @@ def run_app(
             hotkey_mgr.stop()
         if tray is not None:
             tray.stop()
+        if isinstance(mutex_handle, int) and sys.platform == "win32":
+            try:
+                ctypes.WinDLL("kernel32").CloseHandle(mutex_handle)
+            except Exception:
+                pass
 
     return 0

@@ -6,6 +6,24 @@ By default it runs in **`api` mode** using a single unified HTML/CSS/JS interfac
 
 ---
 
+## Installation (Windows Installer / Portable EXE)
+
+Download the latest release from [GitHub Releases](https://github.com/clancydesilva/jarvis/releases):
+
+- **Recommended:** `Jarvis-Setup-1.0.0.exe` — per-user Windows installer (no Admin prompt needed), optional Start-on-Boot & Desktop shortcut, full uninstaller.
+- **Portable:** `Jarvis-1.0.0-windows-x64-portable.zip` — extract anywhere and run `Jarvis.exe`.
+
+> **Note:** Packaged builds store your settings (`config.json`) and local chat history (`data/`) inside `%LOCALAPPDATA%\Jarvis\`. You can open `config.json` anytime from the system tray icon → **Open config.json**.
+
+To build the installer locally from source:
+```powershell
+.\.venv\Scripts\python.exe packaging\generate_icon.py
+.\.venv\Scripts\python.exe -m PyInstaller packaging\jarvis.spec --noconfirm --clean
+"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\jarvis_installer.iss
+```
+
+---
+
 ## How It Works
 
 1. **Red Box — Compact Prompt Bar (`480 × 64` DIPs, auto-scaled for DPI):**

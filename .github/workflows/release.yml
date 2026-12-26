@@ -1,0 +1,94 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.version }}" -replace "^v", ""
+          } else {
+            $v = "${{ github.ref_name }}" -replace "^v", ""
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "tag=v$v" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run unit tests
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
+      - name: Generate Windows icon
+        shell: pwsh
+        run: python packaging/generate_icon.py
+
+      - name: Build standalone EXE (PyInstaller)
+        shell: pwsh
+        run: python -m PyInstaller packaging/jarvis.spec --noconfirm --clean
+
+      - name: Create portable zip
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          Compress-Archive -Path "dist\Jarvis\*" -DestinationPath "dist\Jarvis-$v-windows-x64-portable.zip" -Force
+
+      - name: Build Windows Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } else {
+            $isccPath = $iscc.Source
+          }
+          & $isccPath "/DMyAppVersion=$v" "packaging\jarvis_installer.iss"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Jarvis-Setup-${{ steps.ver.outputs.version }}.exe
+            dist/Jarvis-${{ steps.ver.outputs.version }}-windows-x64-portable.zip
+          generate_release_notes: true
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-windows-${{ steps.ver.outputs.version }}
+          path: |
+            dist/Jarvis-Setup-${{ steps.ver.outputs.version }}.exe
+            dist/Jarvis-${{ steps.ver.outputs.version }}-windows-x64-portable.zip

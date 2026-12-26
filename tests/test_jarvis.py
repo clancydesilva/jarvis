@@ -12,7 +12,8 @@ from PIL import Image
 
 from jarvis.agent_backend import AntigravityBackend, build_agent_policies, format_tool_summary
 from jarvis.chat_store import ChatStore
-from jarvis.config import DEFAULT_CONFIG, load_config, save_config
+from jarvis.config import DEFAULT_CONFIG, load_config, resolve_asset, save_config
+from jarvis.startup_utils import startup_command
 from jarvis.gemini_client import filter_chat_models, parse_sse_chunk, resolve_api_key
 from jarvis.hotkey import VK_APPS, ChordMatcher
 from jarvis.popup import GeminiPopup
@@ -202,8 +203,20 @@ class TestAgentBackend(unittest.TestCase):
     def test_gitignore_excludes_secrets(self) -> None:
         root = Path(__file__).resolve().parent.parent
         gi = (root / ".gitignore").read_text(encoding="utf-8")
-        for pat in ("config.json", ".venv/", "data/"):
+        for pat in ("config.json", ".venv/", "data/", "build/", "dist/"):
             self.assertIn(pat, gi)
+
+    def test_packaging_assets_and_frozen_helpers(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        self.assertTrue(resolve_asset("ui/jarvis_popup.html").exists())
+        self.assertIn("--hidden", startup_command())
+        for rel in (
+            "packaging/generate_icon.py",
+            "packaging/jarvis.spec",
+            "packaging/jarvis_installer.iss",
+            ".github/workflows/release.yml",
+        ):
+            self.assertTrue((root / rel).exists(), f"Missing {rel}")
 
 
 class TestWin32Geometry(unittest.TestCase):

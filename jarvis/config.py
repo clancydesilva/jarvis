@@ -4,11 +4,24 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
+import sys
 from typing import Any
 
-BASE_DIR: Path = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG_PATH: Path = BASE_DIR / "config.json"
+IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
+BUNDLE_DIR: Path = (
+    Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    if IS_FROZEN
+    else Path(__file__).resolve().parent.parent
+)
+USER_DATA_DIR: Path = (
+    (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Jarvis").resolve()
+    if IS_FROZEN
+    else BUNDLE_DIR
+)
+BASE_DIR: Path = USER_DATA_DIR
+DEFAULT_CONFIG_PATH: Path = USER_DATA_DIR / "config.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "api",
@@ -188,8 +201,24 @@ def save_config(cfg: dict[str, Any], path: Path | str | None = None) -> None:
 
 
 def resolve_path(relative_or_abs: str | Path) -> Path:
-    """Resolve a path relative to BASE_DIR if it is not absolute."""
+    """Resolve a mutable user-data path relative to USER_DATA_DIR if not absolute."""
     p = Path(relative_or_abs)
     if p.is_absolute():
         return p
-    return (BASE_DIR / p).resolve()
+    return (USER_DATA_DIR / p).resolve()
+
+
+def resolve_asset(relative_or_abs: str | Path) -> Path:
+    """Resolve a bundled read-only asset path relative to BUNDLE_DIR if not absolute."""
+    p = Path(relative_or_abs)
+    if p.is_absolute():
+        return p
+    return (BUNDLE_DIR / p).resolve()
+
+
+def ensure_config_file(path: Path | str | None = None) -> Path:
+    """Ensure config.json exists on disk (used on first launch of frozen EXE)."""
+    cfg_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
+    if not cfg_path.exists():
+        save_config(copy.deepcopy(DEFAULT_CONFIG), cfg_path)
+    return cfg_path

@@ -71,6 +71,8 @@ class TrayController:
         on_new_chat: Callable[[], None],
         on_reload: Callable[[], None],
         on_reset_position: Callable[[], None],
+        on_toggle_startup: Callable[[], None] | None = None,
+        is_startup_cb: Callable[[], bool] | None = None,
         on_quit: Callable[[], None],
     ) -> None:
         self._config_path = config_path
@@ -81,6 +83,8 @@ class TrayController:
         self._on_new_chat = on_new_chat
         self._on_reload = on_reload
         self._on_reset_position = on_reset_position
+        self._on_toggle_startup = on_toggle_startup
+        self._is_startup_cb = is_startup_cb
         self._on_quit = on_quit
         self._icon: pystray.Icon | None = None
 
@@ -115,6 +119,11 @@ class TrayController:
                 lambda icon, item: self._on_reset_position(),
             ),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "Run on Windows Startup",
+                lambda icon, item: self._on_toggle_startup() if self._on_toggle_startup else None,
+                checked=lambda item: bool(self._is_startup_cb()) if self._is_startup_cb else False,
+            ),
             pystray.MenuItem("Open config.json", lambda icon, item: self._open_config()),
             pystray.MenuItem("Quit Jarvis", lambda icon, item: self._on_quit()),
         )

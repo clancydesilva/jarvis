@@ -16,7 +16,7 @@ import webbrowser
 
 from jarvis.agent_backend import AntigravityBackend
 from jarvis.chat_store import ChatStore
-from jarvis.config import DEFAULT_CONFIG_PATH, load_config, resolve_path, save_config
+from jarvis.config import DEFAULT_CONFIG_PATH, load_config, resolve_asset, resolve_path, save_config
 from jarvis.gemini_client import DEFAULT_MODEL, list_models
 from jarvis.llm_client import is_placeholder_key, resolve_provider_key, stream_provider_chat
 from jarvis.win32_utils import (
@@ -667,6 +667,7 @@ class GeminiPopup:
         *,
         config_path: Path | str | None = None,
         smoke_test: bool = False,
+        smoke_out: str | Path | None = None,
         on_ready: Callable[[], None] | None = None,
     ) -> None:
         self.cfg = cfg
@@ -676,6 +677,7 @@ class GeminiPopup:
         self.api_cfg = cfg.get("api", {})
         self.window_cfg = cfg.get("window", {})
         self.smoke_test = smoke_test
+        self.smoke_out = Path(smoke_out) if smoke_out else None
         self._on_ready = on_ready
         self._ready_fired = False
         self._temp_profile_dir: str | None = None
@@ -738,7 +740,7 @@ class GeminiPopup:
 
     def _get_target_url(self) -> str:
         if self.mode == "api":
-            return resolve_path("ui/jarvis_popup.html").as_uri()
+            return resolve_asset("ui/jarvis_popup.html").as_uri()
         return str(self.web_cfg.get("url", "https://gemini.google.com/app"))
 
     def _is_auth_url(self) -> bool:
@@ -1272,18 +1274,31 @@ class GeminiPopup:
                     url = str(self._window.get_current_url() or "")
             except Exception:
                 url = ""
-            print(f"MODE={self.mode}", flush=True)
-            print(f"UI_READY={ui_ready}", flush=True)
-            print(f"HWND={self._hwnd}", flush=True)
-            print(f"DPI_SCALE={self._dpi_scale}", flush=True)
-            print(f"WORK_AREA={work_area}", flush=True)
-            print(f"COMPACT_RECT={compact_rect}", flush=True)
-            print(f"COMPACT_BAR_ATTACHED={self._compact_bar_attached}", flush=True)
-            print(f"HEADER_BAR_ATTACHED={self._header_bar_attached}", flush=True)
-            print(f"TOPMOST={topmost_compact}", flush=True)
-            print(f"EXPANDED_RECT={expanded_rect}", flush=True)
-            print(f"TOPMOST_AFTER_EXPAND={topmost_expanded}", flush=True)
-            print(f"URL={url}", flush=True)
+            lines = [
+                f"MODE={self.mode}",
+                f"UI_READY={ui_ready}",
+                f"HWND={self._hwnd}",
+                f"DPI_SCALE={self._dpi_scale}",
+                f"WORK_AREA={work_area}",
+                f"COMPACT_RECT={compact_rect}",
+                f"COMPACT_BAR_ATTACHED={self._compact_bar_attached}",
+                f"HEADER_BAR_ATTACHED={self._header_bar_attached}",
+                f"TOPMOST={topmost_compact}",
+                f"EXPANDED_RECT={expanded_rect}",
+                f"TOPMOST_AFTER_EXPAND={topmost_expanded}",
+                f"URL={url}",
+            ]
+            report = "\n".join(lines) + "\n"
+            if self.smoke_out is not None:
+                try:
+                    self.smoke_out.parent.mkdir(parents=True, exist_ok=True)
+                    self.smoke_out.write_text(report, encoding="utf-8")
+                except Exception:
+                    pass
+            try:
+                print(report, end="", flush=True)
+            except Exception:
+                pass
             self.quit()
 
         threading.Thread(target=_report_and_quit, daemon=True).start()
