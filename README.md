@@ -27,8 +27,14 @@ By default it runs in **`api` mode** using a single unified HTML/CSS/JS interfac
    ```
    *(Or double-click `start_jarvis_silent.vbs` to run silently in the background tray.)*
 2. **Add your Gemini API key** in either of two ways:
-   - **In-app:** Paste your key from Google AI Studio right into the setup card (or click the **gear icon `⚙`**) and press **Save Key** — it writes straight to `config.json`.
-   - **Manually:** Copy `config.example.json` to `config.json` (gitignored so secrets stay local), replace `"YOUR_GEMINI_API_KEY_HERE"` (`api.gemini_api_key`), or set the `GEMINI_API_KEY` environment variable.
+   - **In-app:** Click the **gear icon `⚙`** to switch providers (**Gemini**, **Claude**, **DeepSeek**, **OpenAI**, **OpenRouter**, **Ollama**), paste your API key, customize `Base URL` / `Model`, and toggle **Agent** mode permissions (`Ask before edits/commands`, `Read-only`, `Allow all`) and workspace folder.
+   - **Manually:** Copy `config.example.json` to `config.json` (gitignored so secrets stay local), or set standard env vars (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
+
+### Antigravity Agent Mode (PC & File Control)
+Toggle the **Agent** pill in the expanded header to hand prompts to the official `google-antigravity` Python SDK:
+- Streams live replies plus compact **tool-call pills** (`⚙ list_directory: ...`).
+- In default **`Ask before edits/commands`** mode, shows inline **Allow / Deny** approval buttons right inside the popup before running commands or editing files.
+- Supports Gemini directly and local OpenAI-compatible endpoints (e.g., Ollama / LM Studio). Turn **Agent** off for direct chat with Gemini, native Anthropic Claude, DeepSeek, OpenAI, OpenRouter, or Ollama.
 
 *(Want to use your Google AI Pro web session instead? Change `"mode"` to `"web"` in `config.json`.)*
 

@@ -14,9 +14,11 @@ from typing import Any, Callable
 import uuid
 import webbrowser
 
+from jarvis.agent_backend import AntigravityBackend
 from jarvis.chat_store import ChatStore
 from jarvis.config import DEFAULT_CONFIG_PATH, load_config, resolve_path, save_config
-from jarvis.gemini_client import DEFAULT_MODEL, list_models, resolve_api_key, stream_chat
+from jarvis.gemini_client import DEFAULT_MODEL, list_models
+from jarvis.llm_client import is_placeholder_key, resolve_provider_key, stream_provider_chat
 from jarvis.win32_utils import (
     apply_window_styles,
     begin_window_drag,
@@ -38,17 +40,26 @@ AUTH_HOST_SUBSTRINGS = (
     "gds.google.com",
 )
 
-BG_DARK = (24, 25, 28)        # #18191C
-BG_HOVER = (46, 48, 54)       # #2E3036
-BG_ACTIVE = (60, 63, 70)      # #3C3F46
-BORDER_SUBTLE = (46, 48, 54)  # #2E3036
+BG_DARK = (24, 25, 28)
+BG_HOVER = (46, 48, 54)
+BG_ACTIVE = (60, 63, 70)
+BORDER_SUBTLE = (46, 48, 54)
 TEXT_PRIMARY = (236, 238, 242)
 TEXT_MUTED = (168, 174, 184)
-ACCENT_BLUE = (59, 130, 246)       # #3B82F6
-ACCENT_BLUE_HOVER = (96, 165, 250) # #60A5FA
+ACCENT_BLUE = (59, 130, 246)
+ACCENT_BLUE_HOVER = (96, 165, 250)
 CLOSE_RED = (196, 43, 28)
 PIN_ACTIVE_BG = (37, 68, 118)
 PIN_ACTIVE_FG = (219, 234, 254)
+
+PROVIDER_LABELS: dict[str, str] = {
+    "gemini": "Gemini",
+    "claude": "Claude",
+    "deepseek": "DeepSeek",
+    "openai": "OpenAI",
+    "openrouter": "OpenRouter",
+    "ollama": "Ollama (Local)",
+}
 
 FOCUS_GEMINI_JS = """
 (() => {
@@ -131,7 +142,6 @@ COLLAPSE_SIDEBAR_JS = """
 
 
 def _build_submit_gemini_js(query: str) -> str:
-    """Build a Trusted-Types-safe JS snippet that fills Gemini's composer and submits."""
     q_json = json.dumps(query)
     return f"""
 (() => {{
@@ -149,7 +159,6 @@ def _build_submit_gemini_js(query: str) -> str:
     }}
     return null;
   }};
-
   const findSendBtn = () => {{
     const selectors = [
       'button.send-button:not([disabled]):not([aria-disabled="true"])',
@@ -163,7 +172,6 @@ def _build_submit_gemini_js(query: str) -> str:
     }}
     return null;
   }};
-
   const submitInto = (el) => {{
     try {{
       el.focus();
@@ -179,25 +187,17 @@ def _build_submit_gemini_js(query: str) -> str:
           sel.addRange(range);
         }}
         let inserted = false;
-        try {{
-          inserted = document.execCommand('insertText', false, query);
-        }} catch (_) {{
-          inserted = false;
-        }}
+        try {{ inserted = document.execCommand('insertText', false, query); }} catch (_) {{ inserted = false; }}
         if (!inserted) {{
           el.textContent = query;
           el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: query }}));
         }}
       }}
     }} catch (_) {{}}
-
     let sendAttempts = 0;
     const trySend = () => {{
       const btn = findSendBtn();
-      if (btn) {{
-        btn.click();
-        return;
-      }}
+      if (btn) {{ btn.click(); return; }}
       sendAttempts += 1;
       if (sendAttempts >= 12) {{
         try {{
@@ -210,18 +210,12 @@ def _build_submit_gemini_js(query: str) -> str:
     }};
     setTimeout(trySend, 140);
   }};
-
   let attempts = 0;
   const poll = () => {{
     const el = findComposer();
-    if (el) {{
-      submitInto(el);
-      return;
-    }}
+    if (el) {{ submitInto(el); return; }}
     attempts += 1;
-    if (attempts < 30) {{
-      setTimeout(poll, 120);
-    }}
+    if (attempts < 30) setTimeout(poll, 120);
   }};
   poll();
 }})();
@@ -229,36 +223,89 @@ def _build_submit_gemini_js(query: str) -> str:
 
 
 class JarvisCustomBridge:
-    """pywebview JS API bridge for the custom Quick-View UI (mode == 'api')."""
+    """pywebview JS API bridge supporting multi-provider BYOK + Antigravity Agent mode."""
 
     def __init__(self, popup: GeminiPopup, store: ChatStore) -> None:
         self._popup = popup
         self._store = store
+        self._agent_backend = AntigravityBackend()
         self._cancel_event: threading.Event | None = None
         self._gen_lock = threading.Lock()
 
-    def get_init_state(self) -> dict[str, Any]:
-        api_cfg = self._popup.api_cfg
-        models = api_cfg.get("models")
-        if not isinstance(models, list) or not models:
-            models = [DEFAULT_MODEL, "gemini-3.5-flash", "gemini-4-helium", "gemini-helium"]
+    def _providers_cfg(self) -> dict[str, Any]:
+        return self._popup.cfg.setdefault("providers", {"active": "gemini"})
+
+    def _agent_cfg(self) -> dict[str, Any]:
+        return self._popup.cfg.setdefault("agent", {"enabled": False, "workspace_dir": "", "permission_mode": "ask"})
+
+    def _active_provider_id(self) -> str:
+        return str(self._providers_cfg().get("active", "gemini")).strip().lower()
+
+    def _get_provider_cfg(self, pid: str) -> dict[str, Any]:
+        p_all = self._providers_cfg()
+        raw = p_all.get(pid)
+        if isinstance(raw, dict):
+            return raw
         return {
-            "configured": bool(resolve_api_key(api_cfg)),
-            "model": str(api_cfg.get("model", DEFAULT_MODEL)),
-            "models": [str(m) for m in models],
+            "type": "gemini" if pid == "gemini" else ("anthropic" if pid == "claude" else "openai_compatible"),
+            "api_key": "",
+            "base_url": "",
+            "model": DEFAULT_MODEL if pid == "gemini" else "",
+            "models": [DEFAULT_MODEL] if pid == "gemini" else [],
+        }
+
+    def _provider_summary_list(self) -> list[dict[str, Any]]:
+        p_all = self._providers_cfg()
+        out: list[dict[str, Any]] = []
+        for pid, val in p_all.items():
+            if pid == "active" or not isinstance(val, dict):
+                continue
+            out.append({
+                "id": pid,
+                "label": PROVIDER_LABELS.get(pid, pid.capitalize()),
+                "type": str(val.get("type", "openai_compatible")),
+                "base_url": str(val.get("base_url", "")),
+                "model": str(val.get("model", "")),
+                "models": [str(m) for m in (val.get("models") or [])],
+                "configured": bool(resolve_provider_key(pid, val, self._popup.api_cfg)) or pid == "ollama",
+            })
+        return out
+
+    def get_init_state(self) -> dict[str, Any]:
+        pid = self._active_provider_id()
+        pcfg = self._get_provider_cfg(pid)
+        acfg = self._agent_cfg()
+        models = [str(m) for m in (pcfg.get("models") or [])]
+        if pid == "gemini" and not models:
+            models = [DEFAULT_MODEL, "gemini-3.5-flash", "gemini-4-helium", "gemini-helium"]
+        active_model = str(pcfg.get("model") or (self._popup.api_cfg.get("model", DEFAULT_MODEL) if pid == "gemini" else ""))
+        return {
+            "configured": bool(resolve_provider_key(pid, pcfg, self._popup.api_cfg)) or pid == "ollama",
+            "provider": pid,
+            "providers": self._provider_summary_list(),
+            "model": active_model,
+            "models": models,
+            "base_url": str(pcfg.get("base_url", "")),
             "chats": self._store.list_chats(),
             "expanded": self._popup.is_expanded,
             "pinned": self._popup.pinned,
+            "agent": {
+                "enabled": bool(acfg.get("enabled", False)),
+                "workspace_dir": str(acfg.get("workspace_dir", "")),
+                "permission_mode": str(acfg.get("permission_mode", "ask")),
+            },
         }
 
     def refresh_models(self) -> dict[str, Any]:
-        api_cfg = self._popup.api_cfg
-        api_key = resolve_api_key(api_cfg)
-        configured_models = [
-            str(m)
-            for m in (api_cfg.get("models") or [DEFAULT_MODEL, "gemini-3.5-flash", "gemini-4-helium", "gemini-helium"])
-        ]
-        active_model = str(api_cfg.get("model", DEFAULT_MODEL))
+        pid = self._active_provider_id()
+        pcfg = self._get_provider_cfg(pid)
+        active_model = str(pcfg.get("model") or (DEFAULT_MODEL if pid == "gemini" else ""))
+        configured_models = [str(m) for m in (pcfg.get("models") or [])]
+
+        if str(pcfg.get("type", "gemini")).lower() != "gemini":
+            return {"ok": True, "models": configured_models, "model": active_model}
+
+        api_key = resolve_provider_key("gemini", pcfg, self._popup.api_cfg)
         if not api_key:
             return {"ok": False, "models": configured_models, "model": active_model}
         try:
@@ -272,8 +319,124 @@ class JarvisCustomBridge:
             clean = str(name or "").strip()
             if clean and clean not in merged:
                 merged.append(clean)
-        api_cfg["models"] = merged
+        pcfg["models"] = merged
+        self._popup.api_cfg["models"] = merged
         return {"ok": True, "models": merged, "model": active_model}
+
+    def _persist_config_mutation(self, mutate_fn: Callable[[dict[str, Any]], None]) -> None:
+        cfg = load_config(self._popup.config_path)
+        mutate_fn(cfg)
+        save_config(cfg, self._popup.config_path)
+
+    def set_provider(self, provider_id: str) -> dict[str, Any]:
+        pid = str(provider_id or "gemini").strip().lower()
+        p_all = self._providers_cfg()
+        if pid not in p_all or not isinstance(p_all[pid], dict):
+            return {"ok": False, "error": f"Unknown provider: {pid}"}
+        p_all["active"] = pid
+        self._agent_backend.reset()
+        try:
+            def _mut(cfg: dict[str, Any]) -> None:
+                cfg.setdefault("providers", {})["active"] = pid
+            self._persist_config_mutation(_mut)
+        except Exception:
+            log.exception("Failed to save active provider")
+        return {"ok": True, **self.get_init_state()}
+
+    def save_provider_settings(
+        self,
+        provider_id: str,
+        api_key: str = "",
+        base_url: str = "",
+        model: str = "",
+    ) -> dict[str, Any]:
+        pid = str(provider_id or self._active_provider_id()).strip().lower()
+        pcfg = self._get_provider_cfg(pid)
+        clean_key = str(api_key or "").strip()
+        clean_url = str(base_url or "").strip()
+        clean_model = str(model or "").strip()
+
+        if clean_key and not is_placeholder_key(clean_key):
+            pcfg["api_key"] = clean_key
+            if pid == "gemini":
+                self._popup.api_cfg["gemini_api_key"] = clean_key
+        if clean_url:
+            pcfg["base_url"] = clean_url
+        if clean_model:
+            pcfg["model"] = clean_model
+            models = [str(m) for m in (pcfg.get("models") or [])]
+            if clean_model not in models:
+                models.insert(0, clean_model)
+                pcfg["models"] = models
+            if pid == "gemini":
+                self._popup.api_cfg["model"] = clean_model
+
+        self._providers_cfg()["active"] = pid
+        self._providers_cfg()[pid] = pcfg
+        self._agent_backend.reset()
+
+        try:
+            def _mut(cfg: dict[str, Any]) -> None:
+                p_section = cfg.setdefault("providers", {})
+                p_section["active"] = pid
+                target = p_section.setdefault(pid, {})
+                if clean_key and not is_placeholder_key(clean_key):
+                    target["api_key"] = clean_key
+                    if pid == "gemini":
+                        cfg.setdefault("api", {})["gemini_api_key"] = clean_key
+                if clean_url:
+                    target["base_url"] = clean_url
+                if clean_model:
+                    target["model"] = clean_model
+                    m_list = [str(m) for m in (target.get("models") or [])]
+                    if clean_model not in m_list:
+                        m_list.insert(0, clean_model)
+                        target["models"] = m_list
+                    if pid == "gemini":
+                        cfg.setdefault("api", {})["model"] = clean_model
+            self._persist_config_mutation(_mut)
+        except Exception as exc:
+            log.exception("Failed to save provider settings")
+            return {"ok": False, "error": str(exc)}
+
+        return {"ok": True, **self.get_init_state()}
+
+    def set_agent_enabled(self, enabled: bool) -> dict[str, Any]:
+        flag = bool(enabled)
+        self._agent_cfg()["enabled"] = flag
+        if not flag:
+            self._agent_backend.stop()
+        try:
+            def _mut(cfg: dict[str, Any]) -> None:
+                cfg.setdefault("agent", {})["enabled"] = flag
+            self._persist_config_mutation(_mut)
+        except Exception:
+            log.exception("Failed to persist agent.enabled")
+        return {"ok": True, "enabled": flag}
+
+    def save_agent_settings(self, workspace_dir: str, permission_mode: str) -> dict[str, Any]:
+        ws = str(workspace_dir or "").strip()
+        pm = str(permission_mode or "ask").strip().lower()
+        if pm not in ("read_only", "ask", "allow_all"):
+            pm = "ask"
+        acfg = self._agent_cfg()
+        acfg["workspace_dir"] = ws
+        acfg["permission_mode"] = pm
+        self._agent_backend.reset()
+        try:
+            def _mut(cfg: dict[str, Any]) -> None:
+                a_sec = cfg.setdefault("agent", {})
+                a_sec["workspace_dir"] = ws
+                a_sec["permission_mode"] = pm
+            self._persist_config_mutation(_mut)
+        except Exception as exc:
+            log.exception("Failed to save agent settings")
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "workspace_dir": ws, "permission_mode": pm}
+
+    def respond_permission(self, req_id: str, allow: bool) -> dict[str, Any]:
+        resolved = self._agent_backend.resolve_approval(str(req_id), bool(allow))
+        return {"ok": resolved}
 
     def list_chats(self) -> list[dict[str, Any]]:
         return self._store.list_chats()
@@ -287,40 +450,41 @@ class JarvisCustomBridge:
 
     def new_chat(self) -> dict[str, Any]:
         self.stop_generation()
+        self._agent_backend.reset()
         return {"ok": True, "chats": self._store.list_chats()}
 
     def set_model(self, model: str) -> dict[str, Any]:
         clean = str(model or "").strip()
         if not clean:
             return {"ok": False}
-        self._popup.api_cfg["model"] = clean
+        pid = self._active_provider_id()
+        pcfg = self._get_provider_cfg(pid)
+        pcfg["model"] = clean
+        if pid == "gemini":
+            self._popup.api_cfg["model"] = clean
         try:
-            cfg = load_config(self._popup.config_path)
-            cfg.setdefault("api", {})["model"] = clean
-            save_config(cfg, self._popup.config_path)
+            def _mut(cfg: dict[str, Any]) -> None:
+                cfg.setdefault("providers", {}).setdefault(pid, {})["model"] = clean
+                if pid == "gemini":
+                    cfg.setdefault("api", {})["model"] = clean
+            self._persist_config_mutation(_mut)
         except Exception:
             log.exception("Failed to save selected model")
         return {"ok": True, "model": clean}
 
     def set_api_key(self, key: str) -> dict[str, Any]:
-        clean = str(key or "").strip()
-        if not clean:
-            return {"ok": False, "error": "API key cannot be empty."}
-        self._popup.api_cfg["gemini_api_key"] = clean
-        try:
-            cfg = load_config(self._popup.config_path)
-            cfg.setdefault("api", {})["gemini_api_key"] = clean
-            save_config(cfg, self._popup.config_path)
-        except Exception as exc:
-            log.exception("Failed to save API key to config.json")
-            return {"ok": False, "error": str(exc)}
-        return {"ok": True, "configured": True}
+        return self.save_provider_settings(self._active_provider_id(), api_key=key)
 
     def stop_generation(self) -> dict[str, Any]:
         with self._gen_lock:
             if self._cancel_event is not None:
                 self._cancel_event.set()
+        self._agent_backend.stop()
         return {"ok": True}
+
+    def shutdown(self) -> None:
+        self.stop_generation()
+        self._agent_backend.shutdown()
 
     def send_message(
         self,
@@ -332,7 +496,12 @@ class JarvisCustomBridge:
         if not text:
             return {"ok": False, "error": "Message cannot be empty."}
 
-        active_model = str(model or self._popup.api_cfg.get("model", DEFAULT_MODEL)).strip()
+        pid = self._active_provider_id()
+        pcfg = self._get_provider_cfg(pid)
+        acfg = self._agent_cfg()
+        agent_enabled = bool(acfg.get("enabled", False))
+        active_model = str(model or pcfg.get("model") or DEFAULT_MODEL).strip()
+
         chat = self._store.get_chat(chat_id) if chat_id else None
         if chat is None:
             chat = self._store.create_chat(model=active_model)
@@ -340,63 +509,105 @@ class JarvisCustomBridge:
         self._store.update_chat_model(cid, active_model)
         self._store.append_message(cid, "user", text)
 
-        api_key = resolve_api_key(self._popup.api_cfg)
-        if not api_key:
+        api_key = resolve_provider_key(pid, pcfg, self._popup.api_cfg)
+        if not api_key and pid != "ollama":
             return {
                 "ok": False,
                 "chat_id": cid,
                 "chats": self._store.list_chats(),
-                "error": "No Gemini API key configured. Click the gear icon (⚙) above to add your key.",
+                "error": f"No API key configured for '{PROVIDER_LABELS.get(pid, pid)}'. Click ⚙ to add your key.",
             }
 
         self.stop_generation()
-        cancel_event = threading.Event()
-        with self._gen_lock:
-            self._cancel_event = cancel_event
-
         msg_id = uuid.uuid4().hex[:10]
-        contents = self._store.to_gemini_contents(cid)
         system_prompt = str(self._popup.api_cfg.get("system_prompt", ""))
 
-        def _worker() -> None:
-            def _on_chunk(delta: str) -> None:
-                self._popup.emit_js(
-                    f"window.__jarvisStreamChunk && window.__jarvisStreamChunk("
-                    f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(delta)});"
-                )
-
-            def _on_done(full_text: str, cancelled: bool) -> None:
-                if full_text:
-                    self._store.append_message(cid, "model", full_text)
-                updated_chats = self._store.list_chats()
-                self._popup.emit_js(
-                    f"window.__jarvisStreamDone && window.__jarvisStreamDone("
-                    f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(full_text)}, "
-                    f"{'true' if cancelled else 'false'}, {json.dumps(updated_chats)});"
-                )
-
-            def _on_error(err_msg: str) -> None:
-                self._popup.emit_js(
-                    f"window.__jarvisStreamError && window.__jarvisStreamError("
-                    f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(err_msg)});"
-                )
-
-            stream_chat(
-                api_key=api_key,
-                model=active_model,
-                system_prompt=system_prompt,
-                contents=contents,
-                on_chunk=_on_chunk,
-                on_done=_on_done,
-                on_error=_on_error,
-                cancel_event=cancel_event,
+        def _on_chunk(delta: str) -> None:
+            self._popup.emit_js(
+                f"window.__jarvisStreamChunk && window.__jarvisStreamChunk("
+                f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(delta)});"
             )
 
-        threading.Thread(target=_worker, name="JarvisGeminiStream", daemon=True).start()
+        def _on_done(full_text: str, cancelled: bool) -> None:
+            if full_text:
+                self._store.append_message(cid, "model", full_text)
+            updated_chats = self._store.list_chats()
+            self._popup.emit_js(
+                f"window.__jarvisStreamDone && window.__jarvisStreamDone("
+                f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(full_text)}, "
+                f"{'true' if cancelled else 'false'}, {json.dumps(updated_chats)});"
+            )
+
+        def _on_error(err_msg: str) -> None:
+            self._popup.emit_js(
+                f"window.__jarvisStreamError && window.__jarvisStreamError("
+                f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(err_msg)});"
+            )
+
+        if agent_enabled:
+            def _on_thought(thought: str) -> None:
+                self._popup.emit_js(
+                    f"window.__jarvisAgentThought && window.__jarvisAgentThought("
+                    f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(thought)});"
+                )
+
+            def _on_tool_call(t_id: str, t_name: str, summary: str) -> None:
+                self._popup.emit_js(
+                    f"window.__jarvisAgentTool && window.__jarvisAgentTool("
+                    f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(t_id)}, "
+                    f"{json.dumps(t_name)}, {json.dumps(summary)});"
+                )
+
+            def _on_approval(req_id: str, t_name: str, summary: str, reason: str) -> None:
+                self._popup.emit_js(
+                    f"window.__jarvisApprovalRequest && window.__jarvisApprovalRequest("
+                    f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(req_id)}, "
+                    f"{json.dumps(t_name)}, {json.dumps(summary)}, {json.dumps(reason)});"
+                )
+
+            self._agent_backend.run_chat(
+                provider_id=pid,
+                provider_cfg=pcfg,
+                legacy_api_cfg=self._popup.api_cfg,
+                model=active_model,
+                system_prompt=system_prompt,
+                agent_cfg=acfg,
+                prompt=text,
+                on_chunk=_on_chunk,
+                on_thought=_on_thought,
+                on_tool_call=_on_tool_call,
+                on_approval=_on_approval,
+                on_done=_on_done,
+                on_error=_on_error,
+            )
+        else:
+            cancel_event = threading.Event()
+            with self._gen_lock:
+                self._cancel_event = cancel_event
+            stored_chat = self._store.get_chat(cid) or {}
+            messages = list(stored_chat.get("messages", []))
+
+            def _worker() -> None:
+                stream_provider_chat(
+                    provider_id=pid,
+                    provider_cfg=pcfg,
+                    legacy_api_cfg=self._popup.api_cfg,
+                    model=active_model,
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    on_chunk=_on_chunk,
+                    on_done=_on_done,
+                    on_error=_on_error,
+                    cancel_event=cancel_event,
+                )
+
+            threading.Thread(target=_worker, name="JarvisLLMStream", daemon=True).start()
+
         return {
             "ok": True,
             "chat_id": cid,
             "msg_id": msg_id,
+            "agent": agent_enabled,
             "chats": self._store.list_chats(),
         }
 
@@ -417,7 +628,6 @@ class JarvisCustomBridge:
         return {"ok": True, "pinned": self._popup.pinned}
 
     def start_drag(self) -> dict[str, Any]:
-        # Disabled intentionally to prevent modal SC_MOVE mouse-sticking on hover
         return {"ok": False}
 
     def open_external_url(self, url: str) -> dict[str, Any]:
@@ -521,7 +731,6 @@ class GeminiPopup:
             return False
 
     def emit_js(self, script: str) -> None:
-        """Evaluate JS asynchronously on a worker thread so the UI thread can never deadlock."""
         win = self._window
         if win is None:
             return
@@ -574,7 +783,7 @@ class GeminiPopup:
                 pass
 
     def start_drag(self) -> None:
-        self._invoke_ui(lambda: begin_window_drag(self._hwnd) if self._hwnd else None)
+        pass
 
     def _make_flat_button(
         self,
@@ -617,14 +826,12 @@ class GeminiPopup:
 
         btn.Click += _click
         self._delegates.append(_click)
-
         tip = winforms.ToolTip()
         tip.SetToolTip(btn, tooltip_text)
         self._tooltips.append(tip)
         return btn
 
     def _make_send_button(self, winforms: Any, drawing: Any, handler: Any) -> Any:
-        """Custom-painted circular blue Send button for web mode compact bar."""
         size = self._px(34)
         btn = winforms.Button()
         btn.Text = ""
@@ -638,7 +845,6 @@ class GeminiPopup:
         btn.TabStop = False
         btn.Cursor = winforms.Cursors.Hand
         btn.Margin = winforms.Padding(self._px(4), 0, self._px(2), 0)
-
         hover_state = {"hover": False}
 
         def _enter(sender: Any, args: Any) -> None:
@@ -653,7 +859,6 @@ class GeminiPopup:
             g = e.Graphics
             g.SmoothingMode = drawing.Drawing2D.SmoothingMode.AntiAlias
             g.Clear(drawing.Color.FromArgb(*BG_DARK))
-
             color = ACCENT_BLUE_HOVER if hover_state["hover"] else ACCENT_BLUE
             brush = drawing.SolidBrush(drawing.Color.FromArgb(*color))
             try:
@@ -662,7 +867,6 @@ class GeminiPopup:
                 g.FillEllipse(brush, pad, pad, d, d)
             finally:
                 brush.Dispose()
-
             pen = drawing.Pen(drawing.Color.White, max(1.6, float(self._px(2))))
             pen.StartCap = drawing.Drawing2D.LineCap.Round
             pen.EndCap = drawing.Drawing2D.LineCap.Round
@@ -685,7 +889,6 @@ class GeminiPopup:
         btn.Paint += _paint
         btn.Click += _click
         self._delegates.extend([_enter, _leave, _paint, _click])
-
         tip = winforms.ToolTip()
         tip.SetToolTip(btn, "Send (Enter)")
         self._tooltips.append(tip)
@@ -697,13 +900,11 @@ class GeminiPopup:
         bar.Dock = winforms.DockStyle.Top
         bar.BackColor = drawing.Color.FromArgb(*BG_DARK)
         bar.Padding = winforms.Padding(self._px(12), 0, self._px(6), 0)
-
         sep = winforms.Panel()
         sep.Height = max(1, self._px(1))
         sep.Dock = winforms.DockStyle.Bottom
         sep.BackColor = drawing.Color.FromArgb(*BORDER_SUBTLE)
         bar.Controls.Add(sep)
-
         title = winforms.Label()
         title.Text = "✦ Gemini"
         title.ForeColor = drawing.Color.FromArgb(*TEXT_PRIMARY)
@@ -711,15 +912,6 @@ class GeminiPopup:
         title.AutoSize = False
         title.Dock = winforms.DockStyle.Fill
         title.TextAlign = drawing.ContentAlignment.MiddleLeft
-        title.Cursor = winforms.Cursors.SizeAll
-
-        def on_drag(sender: Any, args: Any) -> None:
-            if args.Button == winforms.MouseButtons.Left and self._hwnd:
-                begin_window_drag(self._hwnd)
-
-        bar.MouseDown += on_drag
-        title.MouseDown += on_drag
-        self._delegates.append(on_drag)
 
         btn_panel = winforms.FlowLayoutPanel()
         btn_panel.Dock = winforms.DockStyle.Right
@@ -729,31 +921,15 @@ class GeminiPopup:
         btn_panel.FlowDirection = winforms.FlowDirection.LeftToRight
         btn_panel.BackColor = drawing.Color.Transparent
         btn_panel.Padding = winforms.Padding(0, self._px(4), 0, 0)
-
-        history_btn = self._make_flat_button(
-            winforms, drawing, "☰", "Chat history", self.toggle_history, width_dip=28, height_dip=26, font_size=9.5
-        )
-        new_btn = self._make_flat_button(
-            winforms, drawing, "+", "New chat", self.new_chat, width_dip=28, height_dip=26, font_size=11.0
-        )
-        compact_btn = self._make_flat_button(
-            winforms, drawing, "—", "Collapse to quick bar", self.collapse, width_dip=28, height_dip=26, font_size=9.0
-        )
-        pin_btn = self._make_flat_button(
-            winforms, drawing, "Pin", "Pin open (disable auto-hide)", self.toggle_pin, width_dip=36, height_dip=26, font_size=8.2
-        )
+        history_btn = self._make_flat_button(winforms, drawing, "☰", "Chat history", self.toggle_history, width_dip=28, height_dip=26, font_size=9.5)
+        new_btn = self._make_flat_button(winforms, drawing, "+", "New chat", self.new_chat, width_dip=28, height_dip=26, font_size=11.0)
+        compact_btn = self._make_flat_button(winforms, drawing, "—", "Collapse to quick bar", self.collapse, width_dip=28, height_dip=26, font_size=9.0)
+        pin_btn = self._make_flat_button(winforms, drawing, "Pin", "Pin open (disable auto-hide)", self.toggle_pin, width_dip=36, height_dip=26, font_size=8.2)
         pin_btn.Font = drawing.Font("Segoe UI", 8.2, drawing.FontStyle.Regular)
-        hide_btn = self._make_flat_button(
-            winforms, drawing, "✕", "Close (Esc)", self.hide, width_dip=28, height_dip=26, font_size=9.0, hover_color=CLOSE_RED
-        )
-
+        hide_btn = self._make_flat_button(winforms, drawing, "✕", "Close (Esc)", self.hide, width_dip=28, height_dip=26, font_size=9.0, hover_color=CLOSE_RED)
         self._pin_btn = pin_btn
-        btn_panel.Controls.Add(history_btn)
-        btn_panel.Controls.Add(new_btn)
-        btn_panel.Controls.Add(compact_btn)
-        btn_panel.Controls.Add(pin_btn)
-        btn_panel.Controls.Add(hide_btn)
-
+        for b in (history_btn, new_btn, compact_btn, pin_btn, hide_btn):
+            btn_panel.Controls.Add(b)
         bar.Controls.Add(title)
         bar.Controls.Add(btn_panel)
         title.BringToFront()
@@ -767,18 +943,10 @@ class GeminiPopup:
         panel.BackColor = drawing.Color.FromArgb(*BG_DARK)
         panel.Padding = winforms.Padding(self._px(10), 0, self._px(8), 0)
 
-        def on_drag(sender: Any, args: Any) -> None:
-            if args.Button == winforms.MouseButtons.Left and self._hwnd:
-                begin_window_drag(self._hwnd)
-
-        panel.MouseDown += on_drag
-        self._delegates.append(on_drag)
-
         left_panel = winforms.Panel()
         left_panel.Dock = winforms.DockStyle.Left
         left_panel.Width = self._px(62)
         left_panel.BackColor = drawing.Color.Transparent
-
         spark = winforms.Label()
         spark.Text = "✦"
         spark.ForeColor = drawing.Color.FromArgb(*ACCENT_BLUE_HOVER)
@@ -786,18 +954,10 @@ class GeminiPopup:
         spark.AutoSize = False
         spark.Width = self._px(26)
         spark.Height = bar_h
-        spark.Left = 0
-        spark.Top = 0
         spark.TextAlign = drawing.ContentAlignment.MiddleCenter
-        spark.Cursor = winforms.Cursors.SizeAll
-        spark.MouseDown += on_drag
-
-        hist_btn = self._make_flat_button(
-            winforms, drawing, "☰", "Open chat history", self.open_history, width_dip=30, height_dip=30, font_size=10.5
-        )
+        hist_btn = self._make_flat_button(winforms, drawing, "☰", "Open chat history", self.open_history, width_dip=30, height_dip=30, font_size=10.5)
         hist_btn.Left = self._px(28)
         hist_btn.Top = max(0, (bar_h - hist_btn.Height) // 2)
-
         left_panel.Controls.Add(spark)
         left_panel.Controls.Add(hist_btn)
 
@@ -813,20 +973,14 @@ class GeminiPopup:
             self.submit_compact_query(text)
 
         send_btn = self._make_send_button(winforms, drawing, _submit_from_bar)
-        expand_btn = self._make_flat_button(
-            winforms, drawing, "⤢", "Expand chat", self.expand, width_dip=28, height_dip=30, font_size=10.5
-        )
-        close_btn = self._make_flat_button(
-            winforms, drawing, "✕", "Close (Esc)", self.hide, width_dip=28, height_dip=30, font_size=9.5, hover_color=CLOSE_RED
-        )
-
+        expand_btn = self._make_flat_button(winforms, drawing, "⤢", "Expand chat", self.expand, width_dip=28, height_dip=30, font_size=10.5)
+        close_btn = self._make_flat_button(winforms, drawing, "✕", "Close (Esc)", self.hide, width_dip=28, height_dip=30, font_size=9.5, hover_color=CLOSE_RED)
         send_btn.Left = self._px(4)
         send_btn.Top = max(0, (bar_h - send_btn.Height) // 2)
         expand_btn.Left = send_btn.Left + send_btn.Width + self._px(4)
         expand_btn.Top = max(0, (bar_h - expand_btn.Height) // 2)
         close_btn.Left = expand_btn.Left + expand_btn.Width + self._px(2)
         close_btn.Top = max(0, (bar_h - close_btn.Height) // 2)
-
         right_panel.Controls.Add(send_btn)
         right_panel.Controls.Add(expand_btn)
         right_panel.Controls.Add(close_btn)
@@ -835,7 +989,6 @@ class GeminiPopup:
         input_host.Dock = winforms.DockStyle.Fill
         input_host.BackColor = drawing.Color.FromArgb(*BG_DARK)
         input_host.Padding = winforms.Padding(self._px(6), 0, self._px(6), 0)
-
         tb = winforms.TextBox()
         tb.BorderStyle = getattr(winforms.BorderStyle, "None")
         tb.BackColor = drawing.Color.FromArgb(*BG_DARK)
@@ -866,7 +1019,6 @@ class GeminiPopup:
 
         tb.KeyDown += _on_keydown
         self._delegates.append(_on_keydown)
-
         input_host.Controls.Add(tb)
         self._compact_input = tb
 
@@ -890,12 +1042,9 @@ class GeminiPopup:
         import System.Windows.Forms as WinForms  # type: ignore
 
         form.BackColor = Drawing.Color.FromArgb(*BG_DARK)
-        # Allow compact Red Box height below pywebview's default minimum height
         form.MinimumSize = Drawing.Size(self._px(200), self._px(48))
-
         self._webview_controls = [form.Controls[i] for i in range(form.Controls.Count)]
 
-        # In API mode, the custom HTML/CSS/JS UI renders the entire window with zero seam
         if self.mode == "api" or not self.window_cfg.get("show_control_bar", True):
             return
 
@@ -913,22 +1062,17 @@ class GeminiPopup:
 
         for ctrl in self._webview_controls:
             ctrl.BringToFront()
-
         self._update_pin_button()
-        log.info("Attached two-state WinForms chrome for web mode (dpi_scale=%.2f)", self._dpi_scale)
 
     def _update_pin_button(self) -> None:
         if self.mode == "api":
-            self.emit_js(
-                f"window.__jarvisSetPinned && window.__jarvisSetPinned({'true' if self.pinned else 'false'});"
-            )
+            self.emit_js(f"window.__jarvisSetPinned && window.__jarvisSetPinned({'true' if self.pinned else 'false'});")
             return
         btn = self._pin_btn
         if btn is None:
             return
         try:
             import System.Drawing as Drawing  # type: ignore
-
             if self.pinned:
                 btn.BackColor = Drawing.Color.FromArgb(*PIN_ACTIVE_BG)
                 btn.ForeColor = Drawing.Color.FromArgb(*PIN_ACTIVE_FG)
@@ -1007,7 +1151,6 @@ class GeminiPopup:
             return
         try:
             import System.Windows.Forms as WinForms  # type: ignore
-
             if args.CloseReason == WinForms.CloseReason.UserClosing:
                 args.Cancel = True
                 self.hide()
@@ -1028,7 +1171,6 @@ class GeminiPopup:
             self.emit_js(f"window.__jarvisSetState && window.__jarvisSetState('{mode_str}', {'true' if self._visible else 'false'});")
             if self._visible:
                 self._invoke_ui(self._focus_webview_control)
-
         if self.smoke_test:
             self._finish_smoke_test()
 
@@ -1041,7 +1183,6 @@ class GeminiPopup:
                 self._hwnd = self._get_hwnd_from_control(form)
                 self._dpi_scale = get_system_dpi_scale()
                 self._attach_chrome(form)
-
                 always_on_top = bool(self.window_cfg.get("always_on_top", True))
                 form.TopMost = always_on_top
                 apply_window_styles(
@@ -1050,24 +1191,13 @@ class GeminiPopup:
                     always_on_top=always_on_top,
                     hide_from_taskbar=True,
                 )
-
                 target_h = self._expanded_height_dip() if self._expanded else self._compact_height_dip()
                 x, y, w, h = compute_popup_rect(self.window_cfg, height_override=target_h)
                 start_hidden = bool(self.window_cfg.get("start_hidden", False)) and not self.smoke_test
-                position_window(
-                    self._hwnd,
-                    x,
-                    y,
-                    w,
-                    h,
-                    always_on_top=always_on_top,
-                    activate=not start_hidden,
-                )
-
+                position_window(self._hwnd, x, y, w, h, always_on_top=always_on_top, activate=not start_hidden)
                 form.Deactivate += self._on_form_deactivate
                 form.FormClosing += self._on_form_closing
                 self._delegates.extend([self._on_form_deactivate, self._on_form_closing])
-
                 if start_hidden:
                     form.Hide()
                     self._visible = False
@@ -1077,20 +1207,10 @@ class GeminiPopup:
                     force_foreground(self._hwnd, always_on_top=always_on_top)
                     if not self._expanded:
                         self._focus_compact_input()
-
                 log.info(
                     "Popup initialized: mode=%s hwnd=%s rect=(%d,%d,%d,%d) expanded=%s visible=%s topmost=%s",
-                    self.mode,
-                    self._hwnd,
-                    x,
-                    y,
-                    w,
-                    h,
-                    self._expanded,
-                    self._visible,
-                    is_window_topmost(self._hwnd),
+                    self.mode, self._hwnd, x, y, w, h, self._expanded, self._visible, is_window_topmost(self._hwnd),
                 )
-
                 if self._on_ready is not None and not self._ready_fired:
                     self._ready_fired = True
                     threading.Thread(target=self._on_ready, daemon=True).start()
@@ -1114,28 +1234,24 @@ class GeminiPopup:
             work_area = get_work_area()
             compact_rect = get_window_rect(self._hwnd) if self._hwnd else (0, 0, 0, 0)
             topmost_compact = is_window_topmost(self._hwnd)
-
             ui_ready = False
             if self.mode == "api" and self._window is not None:
                 try:
                     ui_ready = bool(self._window.evaluate_js("Boolean(window.__jarvisReady);"))
                 except Exception:
                     ui_ready = False
-
             expanded_done = threading.Event()
             self._invoke_ui(lambda: (self._expand_impl(animate=False), expanded_done.set()))
             expanded_done.wait(timeout=2.0)
             time.sleep(0.15)
             expanded_rect = get_window_rect(self._hwnd) if self._hwnd else (0, 0, 0, 0)
             topmost_expanded = is_window_topmost(self._hwnd)
-
             url = ""
             try:
                 if self._window is not None:
                     url = str(self._window.get_current_url() or "")
             except Exception:
                 url = ""
-
             print(f"MODE={self.mode}", flush=True)
             print(f"UI_READY={ui_ready}", flush=True)
             print(f"HWND={self._hwnd}", flush=True)
@@ -1158,20 +1274,13 @@ class GeminiPopup:
             return
         self._stop_expand_timer()
         self._last_state_change_at = time.monotonic()
-
         always_on_top = bool(self.window_cfg.get("always_on_top", True))
-        should_animate = (
-            bool(self.window_cfg.get("animate_expand", True))
-            if animate is None
-            else bool(animate)
-        )
+        should_animate = bool(self.window_cfg.get("animate_expand", True)) if animate is None else bool(animate)
         if self.smoke_test:
             should_animate = False
-
         tx, ty, tw, th = compute_popup_rect(self.window_cfg, height_override=self._expanded_height_dip())
         _, _, _, cur_h_px = compute_popup_rect(self.window_cfg, height_override=self._compact_height_dip())
         bottom_edge = ty + th
-
         was_expanded = self._expanded
         self._expanded = True
         if self.mode == "api":
@@ -1181,15 +1290,12 @@ class GeminiPopup:
                 self._compact_panel.Visible = False
             if self._header_bar is not None:
                 self._header_bar.Visible = True
-
         if not should_animate or was_expanded or not self._visible:
             form.TopMost = always_on_top
             position_window(self._hwnd, tx, ty, tw, th, always_on_top=always_on_top, activate=True)
             force_foreground(self._hwnd, always_on_top=always_on_top)
             return
-
         import System.Windows.Forms as WinForms  # type: ignore
-
         steps = 6
         state = {"step": 0}
         timer = WinForms.Timer()
@@ -1218,7 +1324,6 @@ class GeminiPopup:
             t = threading.Timer(0.16, lambda: self._invoke_ui(self._focus_composer))
             t.daemon = True
             t.start()
-
         self._invoke_ui(_do)
 
     def collapse(self) -> None:
@@ -1236,14 +1341,12 @@ class GeminiPopup:
                     self._header_bar.Visible = False
                 if self._compact_panel is not None:
                     self._compact_panel.Visible = True
-
             always_on_top = bool(self.window_cfg.get("always_on_top", True))
             form.TopMost = always_on_top
             x, y, w, h = compute_popup_rect(self.window_cfg, height_override=self._compact_height_dip())
             position_window(self._hwnd, x, y, w, h, always_on_top=always_on_top, activate=True)
             force_foreground(self._hwnd, always_on_top=always_on_top)
             self._focus_compact_input()
-
         self._invoke_ui(_do)
 
     def submit_compact_query(self, query: str) -> None:
@@ -1291,12 +1394,10 @@ class GeminiPopup:
                 return
             self._stop_expand_timer()
             self._last_state_change_at = time.monotonic()
-
             if self._is_auth_url():
                 self._expanded = True
             elif self._start_compact and not self.pinned:
                 self._expanded = False
-
             if self.mode == "api":
                 mode_str = "expanded" if self._expanded else "compact"
                 self.emit_js(f"window.__jarvisSetState && window.__jarvisSetState('{mode_str}', false);")
@@ -1305,17 +1406,14 @@ class GeminiPopup:
                     self._header_bar.Visible = self._expanded
                 if self._compact_panel is not None:
                     self._compact_panel.Visible = not self._expanded
-
             always_on_top = bool(self.window_cfg.get("always_on_top", True))
             form.TopMost = always_on_top
             target_h = self._expanded_height_dip() if self._expanded else self._compact_height_dip()
             x, y, w, h = compute_popup_rect(self.window_cfg, height_override=target_h)
-
             form.Show()
             self._visible = True
             position_window(self._hwnd, x, y, w, h, always_on_top=always_on_top, activate=True)
             force_foreground(self._hwnd, always_on_top=always_on_top)
-
             if self._expanded:
                 t = threading.Timer(0.12, lambda: self._invoke_ui(self._focus_composer))
                 t.daemon = True
@@ -1324,7 +1422,6 @@ class GeminiPopup:
                 t = threading.Timer(0.05, lambda: self._invoke_ui(self._focus_compact_input))
                 t.daemon = True
                 t.start()
-
         self._invoke_ui(_do)
 
     def hide(self) -> None:
@@ -1337,7 +1434,6 @@ class GeminiPopup:
             self._visible = False
             if self._start_compact and not self.pinned:
                 self._expanded = False
-
         self._invoke_ui(_do)
 
     def toggle(self) -> None:
@@ -1351,11 +1447,7 @@ class GeminiPopup:
 
     def set_pinned(self, pinned: bool) -> None:
         self.pinned = bool(pinned)
-
-        def _do() -> None:
-            self._update_pin_button()
-
-        self._invoke_ui(_do)
+        self._invoke_ui(self._update_pin_button)
 
     def reset_position(self) -> None:
         def _do() -> None:
@@ -1365,7 +1457,6 @@ class GeminiPopup:
             target_h = self._expanded_height_dip() if self._expanded else self._compact_height_dip()
             x, y, w, h = compute_popup_rect(self.window_cfg, height_override=target_h)
             position_window(self._hwnd, x, y, w, h, always_on_top=always_on_top, activate=self._visible)
-
         self._invoke_ui(_do)
 
     def new_chat(self) -> None:
@@ -1373,7 +1464,7 @@ class GeminiPopup:
             return
         if self.mode == "api":
             if self._js_api is not None:
-                self._js_api.stop_generation()
+                self._js_api.new_chat()
             self.emit_js("window.__jarvisNewChat && window.__jarvisNewChat();")
         else:
             try:
@@ -1392,7 +1483,7 @@ class GeminiPopup:
     def quit(self) -> None:
         self._quitting = True
         if self._js_api is not None:
-            self._js_api.stop_generation()
+            self._js_api.shutdown()
 
         def _do() -> None:
             self._stop_expand_timer()

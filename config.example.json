@@ -18,6 +18,82 @@
     "chats_file": "data/chats.json",
     "system_prompt": "You are Jarvis, a concise and helpful Windows desktop assistant."
   },
+  "providers": {
+    "active": "gemini",
+    "gemini": {
+      "type": "gemini",
+      "api_key": "",
+      "model": "gemini-3.5-flash-lite",
+      "models": [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-4-helium",
+        "gemini-helium"
+      ]
+    },
+    "claude": {
+      "type": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key": "YOUR_ANTHROPIC_API_KEY_HERE",
+      "model": "claude-sonnet-4-5",
+      "models": [
+        "claude-sonnet-4-5",
+        "claude-opus-4-1",
+        "claude-3-5-haiku-latest"
+      ]
+    },
+    "deepseek": {
+      "type": "openai_compatible",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "YOUR_DEEPSEEK_API_KEY_HERE",
+      "model": "deepseek-chat",
+      "models": [
+        "deepseek-chat",
+        "deepseek-reasoner"
+      ]
+    },
+    "openai": {
+      "type": "openai_compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "YOUR_OPENAI_API_KEY_HERE",
+      "model": "gpt-4.1-mini",
+      "models": [
+        "gpt-4.1-mini",
+        "gpt-4.1",
+        "o4-mini"
+      ]
+    },
+    "openrouter": {
+      "type": "openai_compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "YOUR_OPENROUTER_API_KEY_HERE",
+      "model": "anthropic/claude-sonnet-4.5",
+      "models": [
+        "anthropic/claude-sonnet-4.5",
+        "deepseek/deepseek-chat",
+        "openai/gpt-4.1-mini"
+      ]
+    },
+    "ollama": {
+      "type": "openai_compatible",
+      "base_url": "http://localhost:11434/v1",
+      "api_key": "ollama",
+      "model": "llama3.2",
+      "models": [
+        "llama3.2",
+        "qwen2.5-coder"
+      ]
+    }
+  },
+  "agent": {
+    "enabled": false,
+    "workspace_dir": "",
+    "permission_mode": "ask",
+    "deny_patterns": [
+      "run_command(rm -rf *)",
+      "run_command(Remove-Item *-Recurse*-Force*)"
+    ]
+  },
   "hotkey": {
     "trigger_mode": "tap",
     "hold_threshold_ms": 300,

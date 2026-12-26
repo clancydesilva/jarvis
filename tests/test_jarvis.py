@@ -10,10 +10,16 @@ from unittest import mock
 
 from PIL import Image
 
+from jarvis.agent_backend import AntigravityBackend, build_agent_policies, format_tool_summary
 from jarvis.chat_store import ChatStore
 from jarvis.config import DEFAULT_CONFIG, load_config, save_config
 from jarvis.gemini_client import filter_chat_models, parse_sse_chunk, resolve_api_key
 from jarvis.hotkey import ChordMatcher
+from jarvis.llm_client import (
+    parse_anthropic_sse_chunk,
+    parse_openai_sse_chunk,
+    resolve_provider_key,
+)
 from jarvis.tray import create_tray_icon_image
 from jarvis.win32_utils import compute_popup_rect, get_work_area
 
@@ -124,6 +130,72 @@ class TestGeminiClient(unittest.TestCase):
         ui_src = (root / "ui" / "jarvis_popup.html").read_text(encoding="utf-8")
         self.assertIn("easy_drag=False", popup_src)
         self.assertNotIn("start_drag", ui_src)
+
+
+class TestMultiProviderClient(unittest.TestCase):
+    def test_resolve_provider_key_fallback_and_placeholders(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                resolve_provider_key("gemini", {"api_key": ""}, {"gemini_api_key": "LegacyKey"}),
+                "LegacyKey",
+            )
+            self.assertEqual(
+                resolve_provider_key("claude", {"api_key": "YOUR_ANTHROPIC_API_KEY_HERE"}, None),
+                "",
+            )
+            self.assertEqual(
+                resolve_provider_key("deepseek", {"api_key": "sk-ds-123"}, None),
+                "sk-ds-123",
+            )
+            self.assertEqual(
+                resolve_provider_key("ollama", {"type": "openai_compatible", "api_key": ""}, None),
+                "ollama",
+            )
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "env-ds"}, clear=True):
+            self.assertEqual(
+                resolve_provider_key("deepseek", {"api_key": "YOUR_DEEPSEEK_API_KEY_HERE"}, None),
+                "env-ds",
+            )
+
+    def test_parse_openai_sse_chunk(self) -> None:
+        line = 'data: {"choices":[{"delta":{"content":"Hi there"}}]}'
+        self.assertEqual(parse_openai_sse_chunk(line), "Hi there")
+        self.assertEqual(parse_openai_sse_chunk("data: [DONE]"), "")
+        self.assertEqual(parse_openai_sse_chunk('data: {"choices":[{"delta":{}}]}'), "")
+        self.assertEqual(parse_openai_sse_chunk("data: {broken"), "")
+
+    def test_parse_anthropic_sse_chunk(self) -> None:
+        line = 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello"}}'
+        self.assertEqual(parse_anthropic_sse_chunk(line), "Hello")
+        self.assertEqual(parse_anthropic_sse_chunk('data: {"type":"message_start"}'), "")
+        self.assertEqual(parse_anthropic_sse_chunk("event: ping"), "")
+
+
+class TestAgentBackend(unittest.TestCase):
+    def test_build_agent_policies_modes(self) -> None:
+        ro = build_agent_policies("read_only", [])
+        self.assertTrue(len(ro) >= 6)
+        ask = build_agent_policies("ask", ["run_command(rm -rf *)"], approval_handler=lambda tc: False)
+        self.assertTrue(any(getattr(p, "tool", "") == "run_command" for p in ask))
+        allow = build_agent_policies("allow_all", ["run_command(rm -rf *)"])
+        self.assertTrue(len(allow) >= 2)
+
+    def test_format_tool_summary(self) -> None:
+        self.assertEqual(
+            format_tool_summary("run_command", {"CommandLine": "git status"}),
+            "run_command: git status",
+        )
+        self.assertEqual(format_tool_summary("list_directory", {}), "list_directory")
+
+    def test_resolve_approval_missing_returns_false(self) -> None:
+        backend = AntigravityBackend()
+        self.assertFalse(backend.resolve_approval("missing", True))
+
+    def test_gitignore_excludes_secrets(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        gi = (root / ".gitignore").read_text(encoding="utf-8")
+        for pat in ("config.json", ".venv/", "data/"):
+            self.assertIn(pat, gi)
 
 
 class TestWin32Geometry(unittest.TestCase):
