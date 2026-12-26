@@ -1,6 +1,6 @@
 # J.A.R.V.I.S. — Custom AI Quick-View Pop-Up for Windows
 
-A lightweight, Windows 11 system-tray AI assistant styled after the *Age of Ultron* amber/gold HUD. It repurposes your laptop's physical **Copilot key** (`VK_F23`) — or **`Ctrl + Alt + G`** — into a fast, always-on-top Quick-View overlay anchored **bottom-right above your taskbar**.
+A lightweight, Windows 11 system-tray AI assistant with a J.A.R.V.I.S.-inspired amber HUD. It repurposes your laptop's physical **Copilot key** (`VK_F23`) — or **`Ctrl + Alt + G`** — into a fast, always-on-top Quick-View overlay anchored **bottom-right above your taskbar**.
 
 ### Highlights
 - **Two-state minimalist HUD:** Compact prompt bar (`480 × 64` DIPs) that smoothly expands upward into a full streaming chat panel (`480 × 460` DIPs).
@@ -119,7 +119,7 @@ To add more models to an existing provider's dropdown, append them to its `"mode
 Edit `api.system_prompt` in `config.json` to change how Jarvis responds:
 ```json
 "api": {
-  "system_prompt": "You are J.A.R.V.I.S., Tony Stark's concise, polite British AI assistant. Keep answers brief and direct."
+  "system_prompt": "You are Jarvis, a concise and helpful Windows desktop assistant. Keep answers brief and direct."
 }
 ```
 
@@ -202,14 +202,14 @@ All colors are defined as CSS custom properties in the `:root` block at the top 
   --border-strong: #4a3727;
   --text: #f5efe8;
   --text-muted: #ae9e8e;
-  --accent: #ff8c1a;        /* Age of Ultron amber */
+  --accent: #ff8c1a;        /* Primary amber accent */
   --accent-hover: #ffb347;
   --accent-gold: #ffd180;
   --accent-soft: rgba(255, 140, 26, 0.15);
   --accent-glow: rgba(255, 140, 26, 0.35);
 }
 ```
-For example, swap `--accent` to `#38bdf8` (and matching RGB `56, 189, 248`) for a classic Iron Man arc-reactor cyan theme.
+For example, swap `--accent` to `#38bdf8` (and matching RGB `56, 189, 248`) for a cool cyan accent theme.
 
 ### G. Switching Between API Mode & Web Mode
 Prefer using your **Google AI Pro** web subscription directly instead of an API key? Change one line in `config.json` and restart Jarvis:
