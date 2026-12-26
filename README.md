@@ -10,8 +10,8 @@ By default it runs in **`api` mode** using a single unified HTML/CSS/JS interfac
 
 Download the latest release from [GitHub Releases](https://github.com/clancydesilva/jarvis/releases):
 
-- **Recommended:** `Jarvis-Setup-1.0.1.exe` — per-user Windows installer (no Admin prompt needed), optional Start-on-Boot & Desktop shortcut, full uninstaller.
-- **Portable:** `Jarvis-1.0.1-windows-x64-portable.zip` — extract anywhere and run `Jarvis.exe`.
+- **Recommended:** `Jarvis-Setup-1.0.2.exe` — per-user Windows installer (no Admin prompt needed), optional Start-on-Boot & Desktop shortcut, full uninstaller.
+- **Portable:** `Jarvis-1.0.2-windows-x64-portable.zip` — extract anywhere and run `Jarvis.exe`.
 
 > **Note:** Packaged builds store your settings (`config.json`) and local chat history (`data/`) inside `%LOCALAPPDATA%\Jarvis\`. You can open `config.json` anytime from the system tray icon → **Open config.json**.
 
@@ -45,13 +45,13 @@ To build the installer locally from source:
    ```
    *(Or double-click `start_jarvis_silent.vbs` to run silently in the background tray.)*
 2. **Add your Gemini API key** in either of two ways:
-   - **In-app:** Click the **gear icon `⚙`** to switch providers (**Gemini**, **Claude**, **DeepSeek**, **OpenAI**, **OpenRouter**, **Ollama**), paste your API key, customize `Base URL` / `Model`, and toggle **Agent** mode permissions (`Ask before edits/commands`, `Read-only`, `Allow all`) and workspace folder.
+   - **In-app:** Click the **gear icon `⚙`** to switch providers (**Gemini**, **Claude**, **DeepSeek**, **OpenAI**, **OpenRouter**, **Ollama**), paste your API key, customize `Base URL` / `Model`, and choose **Agent** autonomy level (`Auto-read, ask to edit/run`, `Ask for everything`, or `Allow all (no prompts)`) and workspace folder.
    - **Manually:** Copy `config.example.json` to `config.json` (gitignored so secrets stay local), or set standard env vars (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
 
 ### Antigravity Agent Mode (PC & File Control)
 Toggle the **Agent** pill in the expanded header to hand prompts to the official `google-antigravity` Python SDK:
 - Streams live replies plus compact **tool-call pills** (`⚙ list_directory: ...`).
-- In default **`Ask before edits/commands`** mode, shows inline **Allow / Deny** approval buttons right inside the popup before running commands or editing files.
+- In default **`Auto-read, ask to edit/run`** mode, read-only lookups run automatically and inline **Allow / Deny** approval buttons appear before edits or shell commands. Use **`Ask for everything`** to approve every tool call or **`Allow all (no prompts)`** to run autonomously (still honoring `deny_patterns`). Agent conversations persist per chat in `data/chats.json` and resume seamlessly when reopened from History.
 - Supports Gemini directly and local OpenAI-compatible endpoints (e.g., Ollama / LM Studio). Turn **Agent** off for direct chat with Gemini, native Anthropic Claude, DeepSeek, OpenAI, OpenRouter, or Ollama.
 
 *(Want to use your Google AI Pro web session instead? Change `"mode"` to `"web"` in `config.json`.)*

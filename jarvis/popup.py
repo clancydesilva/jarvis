@@ -14,7 +14,11 @@ from typing import Any, Callable
 import uuid
 import webbrowser
 
-from jarvis.agent_backend import AntigravityBackend
+from jarvis.agent_backend import (
+    AntigravityBackend,
+    format_prior_context_prompt,
+    normalize_permission_mode,
+)
 from jarvis.chat_store import ChatStore
 from jarvis.config import DEFAULT_CONFIG_PATH, load_config, resolve_asset, resolve_path, save_config
 from jarvis.gemini_client import DEFAULT_MODEL, list_models
@@ -300,7 +304,7 @@ class JarvisCustomBridge:
             "agent": {
                 "enabled": bool(acfg.get("enabled", False)),
                 "workspace_dir": str(acfg.get("workspace_dir", "")),
-                "permission_mode": str(acfg.get("permission_mode", "ask")),
+                "permission_mode": normalize_permission_mode(acfg.get("permission_mode", "ask")),
             },
         }
 
@@ -424,9 +428,7 @@ class JarvisCustomBridge:
 
     def save_agent_settings(self, workspace_dir: str, permission_mode: str) -> dict[str, Any]:
         ws = str(workspace_dir or "").strip()
-        pm = str(permission_mode or "ask").strip().lower()
-        if pm not in ("read_only", "ask", "allow_all"):
-            pm = "ask"
+        pm = normalize_permission_mode(permission_mode)
         acfg = self._agent_cfg()
         acfg["workspace_dir"] = ws
         acfg["permission_mode"] = pm
@@ -440,7 +442,7 @@ class JarvisCustomBridge:
         except Exception as exc:
             log.exception("Failed to save agent settings")
             return {"ok": False, "error": str(exc)}
-        return {"ok": True, "workspace_dir": ws, "permission_mode": pm}
+        return {"ok": True, "workspace_dir": ws, "permission_mode": pm, **self.get_init_state()}
 
     def respond_permission(self, req_id: str, allow: bool) -> dict[str, Any]:
         resolved = self._agent_backend.resolve_approval(str(req_id), bool(allow))
@@ -518,6 +520,7 @@ class JarvisCustomBridge:
         if chat is None:
             chat = self._store.create_chat(model=active_model)
         cid = str(chat["id"])
+        prior_messages = list(chat.get("messages", []))
         self._store.update_chat_model(cid, active_model)
         self._store.append_message(cid, "user", text)
 
@@ -585,6 +588,13 @@ class JarvisCustomBridge:
                     f"{json.dumps(t_name)}, {json.dumps(summary)}, {json.dumps(reason)});"
                 )
 
+            agent_conv_id, is_new_agent_conv = self._store.ensure_agent_conversation_id(cid)
+            agent_prompt = (
+                format_prior_context_prompt(prior_messages, text)
+                if (is_new_agent_conv and prior_messages)
+                else text
+            )
+
             self._agent_backend.run_chat(
                 provider_id=pid,
                 provider_cfg=pcfg,
@@ -592,13 +602,14 @@ class JarvisCustomBridge:
                 model=active_model,
                 system_prompt=system_prompt,
                 agent_cfg=acfg,
-                prompt=text,
+                prompt=agent_prompt,
                 on_chunk=_on_chunk,
                 on_thought=_on_thought,
                 on_tool_call=_on_tool_call,
                 on_approval=_on_approval,
                 on_done=_on_done,
                 on_error=_on_error,
+                conversation_id=agent_conv_id,
             )
         else:
             cancel_event = threading.Event()

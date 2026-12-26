@@ -82,6 +82,40 @@ def _format_agent_error(exc: Exception) -> str:
     return msg
 
 
+def normalize_permission_mode(permission_mode: str | None) -> str:
+    """Normalize Agent autonomy level (migrating legacy 'read_only' to 'ask')."""
+    raw = str(permission_mode or "ask").strip().lower()
+    if raw == "read_only":
+        return "ask"
+    if raw in ("ask_all", "ask", "allow_all"):
+        return raw
+    return "ask"
+
+
+def format_prior_context_prompt(prior_messages: list[dict[str, Any]], prompt: str) -> str:
+    """Seed a brand-new Agent session with recent messages from the chat transcript."""
+    if not prior_messages:
+        return prompt
+    lines: list[str] = []
+    for msg in prior_messages[-10:]:
+        text = str(msg.get("text") or "").strip()
+        if not text:
+            continue
+        if len(text) > 800:
+            text = text[:797] + "..."
+        label = "Assistant" if msg.get("role") in ("model", "assistant") else "User"
+        lines.append(f"{label}: {text}")
+    if not lines:
+        return prompt
+    history_block = "\n".join(lines)
+    return (
+        "[Previous conversation history]\n"
+        f"{history_block}\n\n"
+        "[Current user message]\n"
+        f"{prompt}"
+    )
+
+
 def parse_deny_pattern(pattern: str) -> str:
     """Return a clean policy pattern string for google.antigravity.policy.deny."""
     return str(pattern or "").strip()
@@ -92,20 +126,15 @@ def build_agent_policies(
     deny_patterns: list[str] | None,
     approval_handler: Callable[..., Any] | None = None,
 ) -> list[Any]:
-    """Build google.antigravity.policy rules for the configured permission_mode."""
+    """Build google.antigravity.policy rules for the configured autonomy level."""
     from google.antigravity import policy  # type: ignore
 
-    mode = str(permission_mode or "ask").strip().lower()
+    mode = normalize_permission_mode(permission_mode)
     rules: list[Any] = []
 
-    if mode == "read_only":
-        for tool_name in READ_ONLY_TOOLS:
-            rules.append(policy.allow(tool_name))
-        for tool_name in WRITE_OR_EXEC_TOOLS:
-            rules.append(policy.deny(tool_name, reason="Read-only mode is enabled in Jarvis settings."))
-        return rules
-
-    if mode == "allow_all":
+    if mode == "ask_all":
+        rules.append(policy.ask_user("*", handler=approval_handler))
+    elif mode == "allow_all":
         rules.append(policy.allow_all())
     else:
         # "ask": allow read-only tools automatically, prompt user for edits/commands
@@ -255,19 +284,21 @@ class AntigravityBackend:
         model: str,
         system_prompt: str,
         agent_cfg: dict[str, Any],
+        conversation_id: str | None = None,
     ) -> tuple[Any, tuple[Any, ...]]:
         from google.antigravity import (  # type: ignore
-            BuiltinTools,
             CapabilitiesConfig,
             LocalAgentConfig,
             LocalOpenAIAgentConfig,
+            types,
         )
 
         pid = str(provider_id or "gemini").strip().lower()
         ptype = str(provider_cfg.get("type", "gemini")).strip().lower()
         api_key = resolve_provider_key(pid, provider_cfg, legacy_api_cfg)
-        permission_mode = str(agent_cfg.get("permission_mode", "ask")).strip().lower()
+        permission_mode = normalize_permission_mode(agent_cfg.get("permission_mode", "ask"))
         deny_patterns = list(agent_cfg.get("deny_patterns") or [])
+        conv_id = str(conversation_id or "").strip() or None
 
         raw_ws = str(agent_cfg.get("workspace_dir", "")).strip()
         ws_path = Path(raw_ws).expanduser() if raw_ws else Path.home()
@@ -301,21 +332,12 @@ class AntigravityBackend:
                 return False
 
         policies = build_agent_policies(permission_mode, deny_patterns, approval_handler=_ask_handler)
+        capabilities = CapabilitiesConfig(enable_subagents=True)
 
-        if permission_mode == "read_only":
-            capabilities = CapabilitiesConfig(
-                enable_subagents=False,
-                enabled_tools=[
-                    BuiltinTools.LIST_DIR,
-                    BuiltinTools.SEARCH_DIR,
-                    BuiltinTools.FIND_FILE,
-                    BuiltinTools.VIEW_FILE,
-                    BuiltinTools.SEARCH_WEB,
-                    BuiltinTools.READ_URL_CONTENT,
-                ],
-            )
-        else:
-            capabilities = CapabilitiesConfig(enable_subagents=True)
+        session_kwargs: dict[str, Any] = {}
+        if conv_id and len(conv_id) >= 32:
+            session_kwargs["conversation_id"] = conv_id
+            session_kwargs["session_continuation_mode"] = types.SessionContinuationMode.CREATE_OR_RESUME
 
         config_key = (
             pid,
@@ -326,6 +348,7 @@ class AntigravityBackend:
             workspaces[0],
             permission_mode,
             tuple(deny_patterns),
+            conv_id or "",
         )
 
         if ptype == "gemini":
@@ -340,6 +363,7 @@ class AntigravityBackend:
                 workspaces=workspaces,
                 save_dir=save_dir,
                 app_data_dir=app_data_dir,
+                **session_kwargs,
             )
             return cfg, config_key
 
@@ -364,6 +388,7 @@ class AntigravityBackend:
             save_dir=save_dir,
             app_data_dir=app_data_dir,
             env=env,
+            **session_kwargs,
         )
         return cfg, config_key
 
@@ -383,6 +408,7 @@ class AntigravityBackend:
         on_approval: Callable[[str, str, str, str], None],
         on_done: Callable[[str, bool], None],
         on_error: Callable[[str], None],
+        conversation_id: str | None = None,
     ) -> None:
         """Schedule an agent turn on the dedicated asyncio loop."""
         self._approval_cb = on_approval
@@ -400,6 +426,7 @@ class AntigravityBackend:
                     model=model,
                     system_prompt=system_prompt,
                     agent_cfg=agent_cfg,
+                    conversation_id=conversation_id,
                 )
                 if self._agent is None or self._agent_key != cfg_key:
                     await self._close_agent()

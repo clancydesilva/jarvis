@@ -1,7 +1,7 @@
 ; Inno Setup 6 installer script for J.A.R.V.I.S.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.0.2"
 #endif
 
 #define MyAppName "J.A.R.V.I.S."

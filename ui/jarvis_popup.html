@@ -797,9 +797,9 @@
 
             <label for="perm-select">Permissions</label>
             <select id="perm-select" class="field">
-              <option value="ask">Ask before edits/commands</option>
-              <option value="read_only">Read-only (safe)</option>
-              <option value="allow_all">Allow all (fast)</option>
+              <option value="ask">Auto-read, ask to edit/run (Recommended)</option>
+              <option value="ask_all">Ask for everything</option>
+              <option value="allow_all">Allow all (no prompts)</option>
             </select>
           </div>
 
@@ -1051,7 +1051,8 @@
         customModelInput.value = state.model || "";
         if (state.agent) {
           wsInput.value = state.agent.workspace_dir || "";
-          permSelect.value = state.agent.permission_mode || "ask";
+          const pm = state.agent.permission_mode === "read_only" ? "ask" : (state.agent.permission_mode || "ask");
+          permSelect.value = pm;
         }
         if (Array.isArray(state.chats)) {
           chats = state.chats;
@@ -1426,7 +1427,7 @@
         const aRes = await a.save_agent_settings(wsInput.value, permSelect.value);
         if (res && res.ok && aRes && aRes.ok) {
           keyInput.value = "";
-          applyStateSnapshot(res);
+          applyStateSnapshot(aRes);
           settingsStatus.textContent = "Saved to config.json.";
           settingsStatus.className = "key-status ok";
           if (pid === "gemini") refreshModelsAsync();

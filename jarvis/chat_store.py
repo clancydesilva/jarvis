@@ -120,6 +120,20 @@ class ChatStore:
                 chat["model"] = str(model)
                 self._save()
 
+    def ensure_agent_conversation_id(self, chat_id: str) -> tuple[str, bool]:
+        """Return (agent_conversation_id, created_new) persisted on the chat."""
+        with self._lock:
+            chat = self._find(chat_id)
+            if chat is None:
+                raise KeyError(f"Chat not found: {chat_id}")
+            existing = str(chat.get("agent_conversation_id") or "").strip()
+            if len(existing) >= 32:
+                return existing, False
+            new_id = str(uuid.uuid4())
+            chat["agent_conversation_id"] = new_id
+            self._save()
+            return new_id, True
+
     def delete_chat(self, chat_id: str) -> bool:
         """Delete a chat by id. Returns True if removed."""
         with self._lock:

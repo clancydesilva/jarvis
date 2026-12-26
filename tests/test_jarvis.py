@@ -14,7 +14,9 @@ from jarvis.agent_backend import (
     AntigravityBackend,
     _format_agent_error,
     build_agent_policies,
+    format_prior_context_prompt,
     format_tool_summary,
+    normalize_permission_mode,
     patch_antigravity_no_window,
 )
 from jarvis.chat_store import ChatStore
@@ -188,10 +190,20 @@ class TestMultiProviderClient(unittest.TestCase):
 
 class TestAgentBackend(unittest.TestCase):
     def test_build_agent_policies_modes(self) -> None:
-        ro = build_agent_policies("read_only", [])
-        self.assertTrue(len(ro) >= 6)
+        self.assertEqual(normalize_permission_mode("read_only"), "ask")
+        self.assertEqual(normalize_permission_mode("ask_all"), "ask_all")
+        self.assertEqual(normalize_permission_mode("allow_all"), "allow_all")
+        self.assertEqual(normalize_permission_mode("unknown"), "ask")
+
+        ask_all = build_agent_policies("ask_all", [], approval_handler=lambda tc: False)
+        self.assertTrue(any(getattr(p, "tool", "") == "*" and str(getattr(p, "decision", "")).endswith("ASK_USER") for p in ask_all))
+
+        legacy_ro = build_agent_policies("read_only", [], approval_handler=lambda tc: False)
+        self.assertTrue(any(getattr(p, "tool", "") == "view_file" and str(getattr(p, "decision", "")).endswith("APPROVE") for p in legacy_ro))
+        self.assertTrue(any(getattr(p, "tool", "") == "run_command" and str(getattr(p, "decision", "")).endswith("ASK_USER") for p in legacy_ro))
+
         ask = build_agent_policies("ask", ["run_command(rm -rf *)"], approval_handler=lambda tc: False)
-        self.assertTrue(any(getattr(p, "tool", "") == "run_command" for p in ask))
+        self.assertTrue(any(getattr(p, "tool", "") == "run_command" and str(getattr(p, "decision", "")).endswith("ASK_USER") for p in ask))
         allow = build_agent_policies("allow_all", ["run_command(rm -rf *)"])
         self.assertTrue(len(allow) >= 2)
 
@@ -718,6 +730,41 @@ class TestAgentBackendFixes(unittest.TestCase):
         self.assertLessEqual(len(formatted), 500)
         self.assertIn("WS close code 1006", formatted)
         self.assertIn("session was reset", formatted)
+
+    def test_chat_store_ensure_agent_conversation_id_persists_valid_uuid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chats.json"
+            store = ChatStore(path)
+            chat = store.create_chat(model="gemini-3.5-flash-lite")
+            cid = chat["id"]
+
+            conv_id_1, created_1 = store.ensure_agent_conversation_id(cid)
+            self.assertTrue(created_1)
+            self.assertGreaterEqual(len(conv_id_1), 32)
+            self.assertRegex(conv_id_1, r"^[a-zA-Z0-9-]+$")
+
+            conv_id_2, created_2 = store.ensure_agent_conversation_id(cid)
+            self.assertFalse(created_2)
+            self.assertEqual(conv_id_2, conv_id_1)
+
+            reloaded = ChatStore(path)
+            conv_id_3, created_3 = reloaded.ensure_agent_conversation_id(cid)
+            self.assertFalse(created_3)
+            self.assertEqual(conv_id_3, conv_id_1)
+
+    def test_format_prior_context_prompt(self) -> None:
+        self.assertEqual(format_prior_context_prompt([], "Hello"), "Hello")
+        seeded = format_prior_context_prompt(
+            [
+                {"role": "user", "text": "Find my passport"},
+                {"role": "model", "text": "Found it at Desktop\\passport.jpeg"},
+            ],
+            "Copy it over",
+        )
+        self.assertIn("[Previous conversation history]", seeded)
+        self.assertIn("User: Find my passport", seeded)
+        self.assertIn("Assistant: Found it at Desktop\\passport.jpeg", seeded)
+        self.assertIn("[Current user message]\nCopy it over", seeded)
 
 
 if __name__ == "__main__":
