@@ -40,17 +40,17 @@ AUTH_HOST_SUBSTRINGS = (
     "gds.google.com",
 )
 
-BG_DARK = (24, 25, 28)
-BG_HOVER = (46, 48, 54)
-BG_ACTIVE = (60, 63, 70)
-BORDER_SUBTLE = (46, 48, 54)
-TEXT_PRIMARY = (236, 238, 242)
-TEXT_MUTED = (168, 174, 184)
-ACCENT_BLUE = (59, 130, 246)
-ACCENT_BLUE_HOVER = (96, 165, 250)
+BG_DARK = (18, 16, 14)
+BG_HOVER = (40, 33, 27)
+BG_ACTIVE = (53, 43, 34)
+BORDER_SUBTLE = (51, 39, 29)
+TEXT_PRIMARY = (245, 239, 232)
+TEXT_MUTED = (174, 158, 142)
+ACCENT_BLUE = (255, 140, 26)
+ACCENT_BLUE_HOVER = (255, 179, 71)
 CLOSE_RED = (196, 43, 28)
-PIN_ACTIVE_BG = (37, 68, 118)
-PIN_ACTIVE_FG = (219, 234, 254)
+PIN_ACTIVE_BG = (84, 52, 22)
+PIN_ACTIVE_FG = (255, 220, 160)
 
 PROVIDER_LABELS: dict[str, str] = {
     "gemini": "Gemini",
@@ -1515,7 +1515,7 @@ class GeminiPopup:
             os.makedirs(profile_dir, exist_ok=True)
 
         self._window = webview.create_window(
-            title="Jarvis · Gemini",
+            title="J.A.R.V.I.S.",
             url=self._get_target_url(),
             js_api=self._js_api,
             x=x,

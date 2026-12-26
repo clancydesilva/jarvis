@@ -14,43 +14,46 @@ log = logging.getLogger("jarvis.tray")
 
 
 def create_tray_icon_image(size: int = 64) -> Image.Image:
-    """Generate a crisp dark rounded badge with a 4-point Gemini sparkle."""
+    """Generate a dark carbon rounded badge with an Age of Ultron amber J.A.R.V.I.S. core."""
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Dark rounded square badge
+    # Dark obsidian carbon rounded square badge with subtle amber rim
     pad = max(2, size // 16)
     radius = max(8, size // 4)
     draw.rounded_rectangle(
         (pad, pad, size - pad, size - pad),
         radius=radius,
-        fill=(24, 25, 28, 255),
-        outline=(138, 180, 248, 200),
-        width=max(2, size // 24),
+        fill=(18, 16, 14, 255),
+        outline=(255, 140, 26, 210),
+        width=max(2, size // 28),
     )
 
-    # 4-point Gemini sparkle star
     cx = size / 2.0
     cy = size / 2.0
-    outer = size * 0.30
-    inner = size * 0.085
-    points = [
-        (cx, cy - outer),
-        (cx + inner, cy - inner),
-        (cx + outer, cy),
-        (cx + inner, cy + inner),
-        (cx, cy + outer),
-        (cx - inner, cy + inner),
-        (cx - outer, cy),
-        (cx - inner, cy - inner),
-    ]
-    draw.polygon(points, fill=(138, 180, 248, 255))
 
-    # Small highlight dot near top-right
-    r = max(2, size // 18)
-    hx = cx + size * 0.22
-    hy = cy - size * 0.22
-    draw.ellipse((hx - r, hy - r, hx + r, hy + r), fill=(196, 181, 253, 255))
+    # Outer segmented HUD arcs
+    r_outer = size * 0.34
+    box_o = (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer)
+    for start, end in ((15, 85), (115, 185), (215, 290), (315, 355)):
+        draw.arc(box_o, start=start, end=end, fill=(255, 140, 26, 220), width=max(2, size // 26))
+
+    # Inner orbital ring
+    r_mid = size * 0.22
+    box_m = (cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid)
+    for start, end in ((0, 120), (160, 270), (300, 345)):
+        draw.arc(box_m, start=start, end=end, fill=(255, 195, 95, 235), width=max(1, size // 32))
+
+    # Soft solar amber halo + radiant nucleus
+    r_halo = size * 0.14
+    draw.ellipse((cx - r_halo, cy - r_halo, cx + r_halo, cy + r_halo), fill=(255, 140, 26, 120))
+    r_core = size * 0.085
+    draw.ellipse((cx - r_core, cy - r_core, cx + r_core, cy + r_core), fill=(255, 240, 200, 255))
+
+    # Orbital neural nodes
+    for nx, ny in ((cx, cy - r_outer), (cx + r_mid, cy), (cx - r_mid, cy)):
+        rn = max(1, size // 28)
+        draw.ellipse((nx - rn, ny - rn, nx + rn, ny + rn), fill=(255, 215, 130, 255))
     return img
 
 
@@ -123,7 +126,7 @@ class TrayController:
         self._icon = pystray.Icon(
             "Jarvis",
             image,
-            "Jarvis · Gemini",
+            "J.A.R.V.I.S.",
             menu=self._build_menu(),
         )
         self._icon.run_detached()

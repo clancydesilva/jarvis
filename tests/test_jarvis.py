@@ -124,6 +124,13 @@ class TestGeminiClient(unittest.TestCase):
             ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-4-helium", "gemini-helium"],
         )
 
+    def test_jarvis_theme_and_core_present(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        ui_src = (root / "ui" / "jarvis_popup.html").read_text(encoding="utf-8")
+        self.assertIn("jarvis-core", ui_src)
+        self.assertIn("jarvisSpinCW", ui_src)
+        self.assertIn("#ff8c1a", ui_src.lower())
+
     def test_drag_capture_disabled_in_popup_and_ui(self) -> None:
         root = Path(__file__).resolve().parent.parent
         popup_src = (root / "jarvis" / "popup.py").read_text(encoding="utf-8")
@@ -460,6 +467,11 @@ class TestTrayIcon(unittest.TestCase):
         self.assertIsInstance(img, Image.Image)
         self.assertEqual(img.size, (64, 64))
         self.assertEqual(img.mode, "RGBA")
+        # Center nucleus should be bright warm amber/gold (R > G > B)
+        r, g, b, a = img.getpixel((32, 32))
+        self.assertGreater(a, 200)
+        self.assertGreater(r, g)
+        self.assertGreater(g, b)
 
 
 if __name__ == "__main__":
