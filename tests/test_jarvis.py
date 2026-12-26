@@ -10,7 +10,13 @@ from unittest import mock
 
 from PIL import Image
 
-from jarvis.agent_backend import AntigravityBackend, build_agent_policies, format_tool_summary
+from jarvis.agent_backend import (
+    AntigravityBackend,
+    _format_agent_error,
+    build_agent_policies,
+    format_tool_summary,
+    patch_antigravity_no_window,
+)
 from jarvis.chat_store import ChatStore
 from jarvis.config import DEFAULT_CONFIG, load_config, resolve_asset, save_config
 from jarvis.startup_utils import startup_command
@@ -660,6 +666,58 @@ class TestTrayIcon(unittest.TestCase):
         self.assertGreater(a, 200)
         self.assertGreater(r, g)
         self.assertGreater(g, b)
+
+
+class TestAgentBackendFixes(unittest.TestCase):
+    def test_patch_antigravity_no_window_injects_creationflags_and_is_idempotent(self) -> None:
+        calls: list[tuple[tuple, dict]] = []
+
+        class FakeStartupInfo:
+            def __init__(self) -> None:
+                self.dwFlags = 0
+                self.wShowWindow = -1
+
+        class FakeSubprocess:
+            PIPE = "PIPE_SENTINEL"
+            CREATE_NO_WINDOW = 0x08000000
+            STARTF_USESHOWWINDOW = 1
+            SW_HIDE = 0
+            STARTUPINFO = FakeStartupInfo
+
+            def Popen(self, *args, **kwargs):
+                calls.append((args, kwargs))
+                return "PROC"
+
+        class FakeModule:
+            subprocess = FakeSubprocess()
+
+        fake_mod = FakeModule()
+        self.assertTrue(patch_antigravity_no_window(fake_mod))
+        proxy_once = fake_mod.subprocess
+        self.assertTrue(patch_antigravity_no_window(fake_mod))
+        self.assertIs(fake_mod.subprocess, proxy_once)
+        self.assertEqual(fake_mod.subprocess.PIPE, "PIPE_SENTINEL")
+
+        result = fake_mod.subprocess.Popen(["localharness.exe"], stdin=fake_mod.subprocess.PIPE)
+        self.assertEqual(result, "PROC")
+        self.assertEqual(len(calls), 1)
+        args, kwargs = calls[0]
+        self.assertEqual(args, (["localharness.exe"],))
+        self.assertEqual(kwargs["stdin"], "PIPE_SENTINEL")
+        if os.name == "nt":
+            self.assertTrue(kwargs["creationflags"] & FakeSubprocess.CREATE_NO_WINDOW)
+            self.assertTrue(kwargs["startupinfo"].dwFlags & FakeSubprocess.STARTF_USESHOWWINDOW)
+            self.assertEqual(kwargs["startupinfo"].wShowWindow, FakeSubprocess.SW_HIDE)
+
+    def test_format_agent_error_truncates_harness_stderr(self) -> None:
+        noisy = (
+            "Harness process exited unexpectedly (WS close code 1006). "
+            "Harness stderr: " + ("ERROR: logging before google.Init: verbose line\n" * 20)
+        )
+        formatted = _format_agent_error(RuntimeError(noisy))
+        self.assertLessEqual(len(formatted), 500)
+        self.assertIn("WS close code 1006", formatted)
+        self.assertIn("session was reset", formatted)
 
 
 if __name__ == "__main__":

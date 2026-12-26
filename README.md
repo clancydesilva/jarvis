@@ -10,8 +10,8 @@ By default it runs in **`api` mode** using a single unified HTML/CSS/JS interfac
 
 Download the latest release from [GitHub Releases](https://github.com/clancydesilva/jarvis/releases):
 
-- **Recommended:** `Jarvis-Setup-1.0.0.exe` — per-user Windows installer (no Admin prompt needed), optional Start-on-Boot & Desktop shortcut, full uninstaller.
-- **Portable:** `Jarvis-1.0.0-windows-x64-portable.zip` — extract anywhere and run `Jarvis.exe`.
+- **Recommended:** `Jarvis-Setup-1.0.1.exe` — per-user Windows installer (no Admin prompt needed), optional Start-on-Boot & Desktop shortcut, full uninstaller.
+- **Portable:** `Jarvis-1.0.1-windows-x64-portable.zip` — extract anywhere and run `Jarvis.exe`.
 
 > **Note:** Packaged builds store your settings (`config.json`) and local chat history (`data/`) inside `%LOCALAPPDATA%\Jarvis\`. You can open `config.json` anytime from the system tray icon → **Open config.json**.
 

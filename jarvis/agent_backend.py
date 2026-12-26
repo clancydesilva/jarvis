@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+import subprocess
+import sys
 import threading
 from typing import Any, Callable
 import uuid
@@ -28,6 +30,56 @@ READ_ONLY_TOOLS: tuple[str, ...] = (
     "search_web",
     "read_url_content",
 )
+
+
+class _NoWindowSubprocessProxy:
+    """Proxy for local_connection.subprocess that hides console windows on Windows."""
+
+    def __init__(self, real_subprocess: Any) -> None:
+        self._subprocess = real_subprocess
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._subprocess, name)
+
+    def Popen(self, *args: Any, **kwargs: Any) -> Any:
+        if sys.platform == "win32":
+            no_window = getattr(self._subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | no_window
+            if kwargs.get("startupinfo") is None:
+                si = self._subprocess.STARTUPINFO()
+                si.dwFlags |= self._subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = self._subprocess.SW_HIDE
+                kwargs["startupinfo"] = si
+        return self._subprocess.Popen(*args, **kwargs)
+
+
+def patch_antigravity_no_window(target_module: Any | None = None) -> bool:
+    """Idempotently wrap local_connection.subprocess.Popen to avoid console pop-ups on Windows."""
+    if sys.platform != "win32" and target_module is None:
+        return False
+    if target_module is None:
+        from google.antigravity.connections.local import local_connection as target_module  # type: ignore
+
+    if getattr(target_module, "_jarvis_no_window_patched", False):
+        return True
+    target_module.subprocess = _NoWindowSubprocessProxy(target_module.subprocess)
+    setattr(target_module, "_jarvis_no_window_patched", True)
+    return True
+
+
+def _format_agent_error(exc: Exception) -> str:
+    """Log the full agent exception and return a clean, bounded error message for the UI."""
+    log.error("Antigravity agent error: %s", exc)
+    msg = str(exc).strip()
+    if "Harness stderr:" in msg and len(msg) > 450:
+        lead = msg.split("Harness stderr:", 1)[0].strip()
+        if "WS close code 1006" in lead or "exited unexpectedly" in lead:
+            msg = f"{lead} (session was reset; try again)"
+        else:
+            msg = f"{lead} (session was reset; see logs for details)"
+    if len(msg) > 500:
+        msg = msg[:497] + "..."
+    return msg
 
 
 def parse_deny_pattern(pattern: str) -> str:
@@ -225,6 +277,8 @@ class AntigravityBackend:
 
         save_dir = str(resolve_path("data/antigravity_sessions"))
         Path(save_dir).mkdir(parents=True, exist_ok=True)
+        app_data_dir = str(resolve_path("data/antigravity_appdata").resolve())
+        Path(app_data_dir).mkdir(parents=True, exist_ok=True)
 
         async def _ask_handler(tool_call: Any, reason: str = "") -> bool:
             cb = self._approval_cb
@@ -285,6 +339,7 @@ class AntigravityBackend:
                 policies=policies,
                 workspaces=workspaces,
                 save_dir=save_dir,
+                app_data_dir=app_data_dir,
             )
             return cfg, config_key
 
@@ -307,6 +362,7 @@ class AntigravityBackend:
             policies=policies,
             workspaces=workspaces,
             save_dir=save_dir,
+            app_data_dir=app_data_dir,
             env=env,
         )
         return cfg, config_key
@@ -347,6 +403,7 @@ class AntigravityBackend:
                 )
                 if self._agent is None or self._agent_key != cfg_key:
                     await self._close_agent()
+                    patch_antigravity_no_window()
                     from google.antigravity import Agent  # type: ignore
 
                     self._agent_cm = Agent(cfg)
@@ -388,7 +445,8 @@ class AntigravityBackend:
             except asyncio.CancelledError:
                 cancelled = True
             except Exception as exc:
-                on_error(str(exc))
+                await self._close_agent()
+                on_error(_format_agent_error(exc))
                 return
             finally:
                 self._current_response = None
