@@ -14,7 +14,8 @@ from jarvis.agent_backend import AntigravityBackend, build_agent_policies, forma
 from jarvis.chat_store import ChatStore
 from jarvis.config import DEFAULT_CONFIG, load_config, save_config
 from jarvis.gemini_client import filter_chat_models, parse_sse_chunk, resolve_api_key
-from jarvis.hotkey import ChordMatcher
+from jarvis.hotkey import VK_APPS, ChordMatcher
+from jarvis.popup import GeminiPopup
 from jarvis.llm_client import (
     parse_anthropic_sse_chunk,
     parse_openai_sse_chunk,
@@ -459,6 +460,180 @@ class TestChordMatcher(unittest.TestCase):
             active_mods=frozenset({"win", "shift"}),
         )
         self.assertEqual(len(hits), 1)
+
+    def test_press_and_hold_copilot_tap_sequence(self) -> None:
+        now = [0.0]
+        taps, holds = [], []
+        matcher = ChordMatcher(
+            self._base_cfg("press_and_hold", threshold_ms=300, modifiers=None),
+            on_tap=lambda: taps.append(1),
+            on_hold=lambda: holds.append(1),
+            use_timers=False,
+            clock=lambda: now[0],
+        )
+        # Exact laptop tap trace: SHIFT+WIN+F23 down/up -> VK_APPS down -> 47ms -> VK_APPS up
+        self.assertEqual(
+            matcher.handle_key_event(is_down=True, vk_code=134, scan_code=110, active_mods=frozenset({"win", "shift"})),
+            (True, True),
+        )
+        self.assertEqual(
+            matcher.handle_key_event(is_down=False, vk_code=134, scan_code=110, active_mods=frozenset({"win", "shift"})),
+            (True, False),
+        )
+        self.assertEqual(
+            matcher.handle_key_event(is_down=True, vk_code=VK_APPS, scan_code=93, active_mods=frozenset()),
+            (True, False),
+        )
+        now[0] = 0.047
+        self.assertEqual(
+            matcher.handle_key_event(is_down=False, vk_code=VK_APPS, scan_code=93, active_mods=frozenset()),
+            (True, False),
+        )
+        self.assertEqual(len(taps), 1)
+        self.assertEqual(len(holds), 0)
+
+    def test_press_and_hold_copilot_hold_sequence(self) -> None:
+        now = [0.0]
+        taps, holds = [], []
+        matcher = ChordMatcher(
+            self._base_cfg("press_and_hold", threshold_ms=300, modifiers=None),
+            on_tap=lambda: taps.append(1),
+            on_hold=lambda: holds.append(1),
+            use_timers=False,
+            clock=lambda: now[0],
+        )
+        # Exact laptop hold trace: SHIFT+WIN+F23 down/up -> VK_APPS down -> 500ms -> bare F23 down -> 1141ms -> F23 up -> VK_APPS up
+        matcher.handle_key_event(is_down=True, vk_code=134, scan_code=110, active_mods=frozenset({"win", "shift"}))
+        matcher.handle_key_event(is_down=False, vk_code=134, scan_code=110, active_mods=frozenset({"win", "shift"}))
+        matcher.handle_key_event(is_down=True, vk_code=VK_APPS, scan_code=93, active_mods=frozenset())
+        now[0] = 0.500
+        self.assertEqual(
+            matcher.handle_key_event(is_down=True, vk_code=134, scan_code=110, active_mods=frozenset()),
+            (True, False),
+        )
+        now[0] = 1.641
+        self.assertEqual(
+            matcher.handle_key_event(is_down=False, vk_code=134, scan_code=110, active_mods=frozenset()),
+            (True, False),
+        )
+        self.assertEqual(
+            matcher.handle_key_event(is_down=False, vk_code=VK_APPS, scan_code=93, active_mods=frozenset()),
+            (True, False),
+        )
+        self.assertEqual(len(taps), 0)
+        self.assertEqual(len(holds), 1)
+
+    def test_press_and_hold_copilot_repeating_f23_hold_without_vk_apps(self) -> None:
+        now = [0.0]
+        taps, holds = [], []
+        matcher = ChordMatcher(
+            self._base_cfg("press_and_hold", threshold_ms=300, modifiers=None),
+            on_tap=lambda: taps.append(1),
+            on_hold=lambda: holds.append(1),
+            use_timers=False,
+            clock=lambda: now[0],
+        )
+        # Reproduces user's live log: vk=134 repeats every 50ms for 1.0s with win+shift and no VK_APPS
+        for step in range(21):
+            now[0] = step * 0.05
+            suppress, _ = matcher.handle_key_event(
+                is_down=True,
+                vk_code=134,
+                scan_code=110,
+                active_mods=frozenset({"win", "shift"}),
+            )
+            self.assertTrue(suppress)
+        self.assertEqual(len(taps), 0)
+        self.assertEqual(len(holds), 1)
+
+        # Simulated keyup after gap cleans up so a future press works cleanly
+        now[0] = 1.25
+        matcher.handle_key_event(
+            is_down=False,
+            vk_code=134,
+            scan_code=110,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        self.assertIsNone(matcher._copilot_pending)
+
+    def test_press_and_hold_unrelated_vk_apps_not_suppressed(self) -> None:
+        taps, holds = [], []
+        matcher = ChordMatcher(
+            self._base_cfg("press_and_hold", threshold_ms=300, modifiers=None),
+            on_tap=lambda: taps.append(1),
+            on_hold=lambda: holds.append(1),
+            use_timers=False,
+        )
+        self.assertEqual(
+            matcher.handle_key_event(is_down=True, vk_code=VK_APPS, scan_code=93, active_mods=frozenset()),
+            (False, False),
+        )
+        self.assertEqual(
+            matcher.handle_key_event(is_down=False, vk_code=VK_APPS, scan_code=93, active_mods=frozenset()),
+            (False, False),
+        )
+        self.assertEqual(len(taps), 0)
+        self.assertEqual(len(holds), 0)
+
+    def test_press_and_hold_fallback_hotkey_tap_vs_hold(self) -> None:
+        now = [0.0]
+        taps, holds = [], []
+        matcher = ChordMatcher(
+            self._base_cfg("press_and_hold", threshold_ms=300, modifiers=None),
+            on_tap=lambda: taps.append(1),
+            on_hold=lambda: holds.append(1),
+            use_timers=False,
+            clock=lambda: now[0],
+        )
+        # Short tap on Ctrl+Alt+G
+        matcher.handle_key_event(is_down=True, vk_code=71, scan_code=34, active_mods=frozenset({"ctrl", "alt"}))
+        now[0] = 0.080
+        matcher.handle_key_event(is_down=False, vk_code=71, scan_code=34, active_mods=frozenset({"ctrl", "alt"}))
+        self.assertEqual((len(taps), len(holds)), (1, 0))
+
+        # Long hold on Ctrl+Alt+G
+        now[0] = 1.000
+        matcher.handle_key_event(is_down=True, vk_code=71, scan_code=34, active_mods=frozenset({"ctrl", "alt"}))
+        now[0] = 1.400
+        matcher.handle_key_event(is_down=False, vk_code=71, scan_code=34, active_mods=frozenset({"ctrl", "alt"}))
+        self.assertEqual((len(taps), len(holds)), (1, 1))
+
+    def test_background_activity_routing(self) -> None:
+        cfg = dict(DEFAULT_CONFIG)
+        popup = GeminiPopup(cfg, smoke_test=True)
+        popup._visible = False
+        calls = []
+        popup.show = lambda **kw: calls.append(("show", kw))  # type: ignore
+        popup.hide = lambda: calls.append(("hide", {}))  # type: ignore
+        popup.expand = lambda animate=None: calls.append(("expand", {"animate": animate}))  # type: ignore
+
+        # Idle + tap -> compact + new chat
+        popup.has_background_activity = lambda: False  # type: ignore
+        popup.handle_hotkey_tap()
+        self.assertEqual(calls[-1], ("show", {"force_expanded": False, "start_new_chat": True}))
+
+        # Idle + hold -> expanded + new chat
+        popup.handle_hotkey_hold()
+        self.assertEqual(calls[-1], ("show", {"force_expanded": True, "start_new_chat": True}))
+
+        # Background activity + tap -> expanded + resume same chat
+        popup.has_background_activity = lambda: True  # type: ignore
+        popup.handle_hotkey_tap()
+        self.assertEqual(calls[-1], ("show", {"force_expanded": True, "start_new_chat": False}))
+
+        # Background activity + hold -> expanded + resume same chat
+        popup.handle_hotkey_hold()
+        self.assertEqual(calls[-1], ("show", {"force_expanded": True, "start_new_chat": False}))
+
+        # Visible + compact + hold -> expand
+        popup._visible = True
+        popup._expanded = False
+        popup.handle_hotkey_hold()
+        self.assertEqual(calls[-1], ("expand", {"animate": True}))
+
+        # Visible + tap -> hide
+        popup.handle_hotkey_tap()
+        self.assertEqual(calls[-1], ("hide", {}))
 
 
 class TestTrayIcon(unittest.TestCase):

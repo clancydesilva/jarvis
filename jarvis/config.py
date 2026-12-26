@@ -107,7 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         ],
     },
     "hotkey": {
-        "trigger_mode": "tap",
+        "trigger_mode": "press_and_hold",
         "hold_threshold_ms": 300,
         "copilot_key": {
             "enabled": True,

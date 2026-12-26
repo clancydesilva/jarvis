@@ -231,6 +231,14 @@ class JarvisCustomBridge:
         self._agent_backend = AntigravityBackend()
         self._cancel_event: threading.Event | None = None
         self._gen_lock = threading.Lock()
+        self._busy = False
+        self._finished_while_hidden = False
+
+    def has_background_activity(self) -> bool:
+        return bool(self._busy or self._finished_while_hidden)
+
+    def mark_viewed(self) -> None:
+        self._finished_while_hidden = False
 
     def _providers_cfg(self) -> dict[str, Any]:
         return self._popup.cfg.setdefault("providers", {"active": "gemini"})
@@ -450,6 +458,8 @@ class JarvisCustomBridge:
 
     def new_chat(self) -> dict[str, Any]:
         self.stop_generation()
+        self._busy = False
+        self._finished_while_hidden = False
         self._agent_backend.reset()
         return {"ok": True, "chats": self._store.list_chats()}
 
@@ -479,6 +489,8 @@ class JarvisCustomBridge:
         with self._gen_lock:
             if self._cancel_event is not None:
                 self._cancel_event.set()
+        self._busy = False
+        self._finished_while_hidden = False
         self._agent_backend.stop()
         return {"ok": True}
 
@@ -519,6 +531,8 @@ class JarvisCustomBridge:
             }
 
         self.stop_generation()
+        self._busy = True
+        self._finished_while_hidden = False
         msg_id = uuid.uuid4().hex[:10]
         system_prompt = str(self._popup.api_cfg.get("system_prompt", ""))
 
@@ -529,6 +543,9 @@ class JarvisCustomBridge:
             )
 
         def _on_done(full_text: str, cancelled: bool) -> None:
+            self._busy = False
+            if not self._popup.is_visible:
+                self._finished_while_hidden = True
             if full_text:
                 self._store.append_message(cid, "model", full_text)
             updated_chats = self._store.list_chats()
@@ -539,6 +556,9 @@ class JarvisCustomBridge:
             )
 
         def _on_error(err_msg: str) -> None:
+            self._busy = False
+            if not self._popup.is_visible:
+                self._finished_while_hidden = True
             self._popup.emit_js(
                 f"window.__jarvisStreamError && window.__jarvisStreamError("
                 f"{json.dumps(cid)}, {json.dumps(msg_id)}, {json.dumps(err_msg)});"
@@ -1387,17 +1407,33 @@ class GeminiPopup:
     def toggle_history(self) -> None:
         self.open_history()
 
-    def show(self) -> None:
+    def has_background_activity(self) -> bool:
+        if self._js_api is not None:
+            return self._js_api.has_background_activity()
+        return False
+
+    def show(self, *, force_expanded: bool | None = None, start_new_chat: bool = False) -> None:
         def _do() -> None:
             form = self._form
             if form is None or form.IsDisposed:
                 return
             self._stop_expand_timer()
             self._last_state_change_at = time.monotonic()
-            if self._is_auth_url():
+
+            if start_new_chat and self.mode == "api" and self._js_api is not None:
+                self._js_api.new_chat()
+                self.emit_js("window.__jarvisNewChat && window.__jarvisNewChat();")
+
+            if force_expanded is not None:
+                self._expanded = bool(force_expanded)
+            elif self._is_auth_url():
                 self._expanded = True
             elif self._start_compact and not self.pinned:
                 self._expanded = False
+
+            if self._js_api is not None:
+                self._js_api.mark_viewed()
+
             if self.mode == "api":
                 mode_str = "expanded" if self._expanded else "compact"
                 self.emit_js(f"window.__jarvisSetState && window.__jarvisSetState('{mode_str}', false);")
@@ -1424,6 +1460,30 @@ class GeminiPopup:
                 t.start()
         self._invoke_ui(_do)
 
+    def handle_hotkey_tap(self) -> None:
+        if self._visible:
+            self.hide()
+        elif self.has_background_activity():
+            self.show(force_expanded=True, start_new_chat=False)
+        else:
+            self.show(force_expanded=False, start_new_chat=True)
+
+    def handle_hotkey_hold(self) -> None:
+        if self._visible:
+            if not self._expanded:
+                self.expand(animate=True)
+            else:
+                self._invoke_ui(
+                    lambda: force_foreground(
+                        self._hwnd,
+                        always_on_top=bool(self.window_cfg.get("always_on_top", True)),
+                    )
+                )
+        elif self.has_background_activity():
+            self.show(force_expanded=True, start_new_chat=False)
+        else:
+            self.show(force_expanded=True, start_new_chat=True)
+
     def hide(self) -> None:
         def _do() -> None:
             form = self._form
@@ -1437,10 +1497,7 @@ class GeminiPopup:
         self._invoke_ui(_do)
 
     def toggle(self) -> None:
-        if self._visible:
-            self.hide()
-        else:
-            self.show()
+        self.handle_hotkey_tap()
 
     def toggle_pin(self) -> None:
         self.set_pinned(not self.pinned)
@@ -1527,7 +1584,7 @@ class GeminiPopup:
             frameless=bool(self.window_cfg.get("frameless", True)),
             easy_drag=False,
             on_top=bool(self.window_cfg.get("always_on_top", True)),
-            background_color="#18191C",
+            background_color="#12100E",
             hidden=bool(self.window_cfg.get("start_hidden", False)) and not self.smoke_test,
         )
         self._window.events.shown += self._on_shown

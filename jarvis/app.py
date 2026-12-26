@@ -81,6 +81,8 @@ def run_app(
             cfg.get("hotkey", {}),
             hide_on_escape=bool(cfg.get("window", {}).get("hide_on_escape", True)),
             on_toggle=popup.toggle,
+            on_tap=popup.handle_hotkey_tap,
+            on_hold=popup.handle_hotkey_hold,
             on_escape=popup.hide,
             is_visible_cb=lambda: popup.is_visible,
             get_hwnd_cb=lambda: popup.hwnd,
