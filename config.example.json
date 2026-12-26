@@ -1,0 +1,66 @@
+{
+  "mode": "api",
+  "web": {
+    "url": "https://gemini.google.com/app",
+    "profile_dir": "data/webview2_profile",
+    "auto_focus_input": true,
+    "collapse_sidebar": false
+  },
+  "api": {
+    "gemini_api_key": "YOUR_GEMINI_API_KEY_HERE",
+    "model": "gemini-3.5-flash-lite",
+    "models": [
+      "gemini-3.5-flash-lite",
+      "gemini-3.5-flash",
+      "gemini-4-helium",
+      "gemini-helium"
+    ],
+    "chats_file": "data/chats.json",
+    "system_prompt": "You are Jarvis, a concise and helpful Windows desktop assistant."
+  },
+  "hotkey": {
+    "trigger_mode": "tap",
+    "hold_threshold_ms": 300,
+    "copilot_key": {
+      "enabled": true,
+      "modifiers": null,
+      "vk_code": 134,
+      "vk_name": "VK_F23",
+      "scan_code": null,
+      "suppress_os_default": true
+    },
+    "fallback_hotkey": {
+      "enabled": true,
+      "modifiers": [
+        "ctrl",
+        "alt"
+      ],
+      "vk_code": 71,
+      "vk_name": "G",
+      "suppress_os_default": true
+    }
+  },
+  "window": {
+    "anchor": "bottom_right",
+    "width": 480,
+    "compact_height": 64,
+    "expanded_height": 460,
+    "height": 460,
+    "margin_left": 12,
+    "margin_right": 12,
+    "margin_bottom": 12,
+    "dpi_scale_dimensions": true,
+    "start_compact": true,
+    "animate_expand": true,
+    "always_on_top": true,
+    "auto_hide_on_blur": true,
+    "hide_on_escape": true,
+    "start_hidden": false,
+    "rounded_corners": true,
+    "frameless": true,
+    "show_control_bar": true
+  },
+  "startup": {
+    "run_on_windows_startup": false
+  }
+}

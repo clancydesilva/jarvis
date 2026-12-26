@@ -1,0 +1,394 @@
+"""Unit tests for Jarvis core modules."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PIL import Image
+
+from jarvis.chat_store import ChatStore
+from jarvis.config import DEFAULT_CONFIG, load_config, save_config
+from jarvis.gemini_client import filter_chat_models, parse_sse_chunk, resolve_api_key
+from jarvis.hotkey import ChordMatcher
+from jarvis.tray import create_tray_icon_image
+from jarvis.win32_utils import compute_popup_rect, get_work_area
+
+
+class TestConfig(unittest.TestCase):
+    def test_load_merges_defaults_and_preserves_placeholders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text('{"window": {"width": 520}}', encoding="utf-8")
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg["window"]["width"], 520)
+            self.assertEqual(cfg["window"]["anchor"], "bottom_right")
+            self.assertTrue(cfg["window"]["start_compact"])
+            self.assertEqual(cfg["api"]["gemini_api_key"], "YOUR_GEMINI_API_KEY_HERE")
+            self.assertEqual(cfg["api"]["model"], "gemini-3.5-flash-lite")
+            self.assertEqual(cfg["mode"], "api")
+
+    def test_save_and_reload_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "nested" / "config.json"
+            cfg = dict(DEFAULT_CONFIG)
+            save_config(cfg, cfg_path)
+            reloaded = load_config(cfg_path)
+            self.assertEqual(reloaded["hotkey"]["copilot_key"]["vk_code"], 134)
+            self.assertIsNone(reloaded["hotkey"]["copilot_key"]["modifiers"])
+            self.assertIsNone(reloaded["hotkey"]["copilot_key"]["scan_code"])
+            self.assertEqual(reloaded["hotkey"]["fallback_hotkey"]["vk_code"], 71)
+
+
+class TestChatStore(unittest.TestCase):
+    def test_create_append_autotitle_reload_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chats.json"
+            store = ChatStore(path)
+            c1 = store.create_chat(model="gemini-2.5-flash")
+            c2 = store.create_chat(model="gemini-2.5-pro")
+
+            store.append_message(c1["id"], "user", "Explain quantum tunneling in simple words please")
+            store.append_message(c1["id"], "model", "Particles can pass through barriers.")
+            store.append_message(c2["id"], "user", "Hello!")
+
+            # Reload from disk to verify persistence
+            reloaded = ChatStore(path)
+            listed = reloaded.list_chats()
+            self.assertEqual(len(listed), 2)
+            # Most recently updated chat (c2) appears first
+            self.assertEqual(listed[0]["id"], c2["id"])
+            self.assertEqual(listed[1]["id"], c1["id"])
+            self.assertTrue(listed[1]["title"].startswith("Explain quantum tunneling"))
+            self.assertTrue(listed[1]["title"].endswith("..."))
+
+            contents = reloaded.to_gemini_contents(c1["id"])
+            self.assertEqual(
+                contents,
+                [
+                    {"role": "user", "parts": [{"text": "Explain quantum tunneling in simple words please"}]},
+                    {"role": "model", "parts": [{"text": "Particles can pass through barriers."}]},
+                ],
+            )
+
+            self.assertTrue(reloaded.delete_chat(c2["id"]))
+            self.assertFalse(reloaded.delete_chat("nonexistent"))
+            self.assertEqual(len(ChatStore(path).list_chats()), 1)
+
+
+class TestGeminiClient(unittest.TestCase):
+    def test_resolve_api_key_placeholder_env_and_explicit(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(resolve_api_key({"gemini_api_key": "YOUR_GEMINI_API_KEY_HERE"}), "")
+            self.assertEqual(resolve_api_key({"gemini_api_key": ""}), "")
+            self.assertEqual(resolve_api_key({"gemini_api_key": "AIzaRealKey"}), "AIzaRealKey")
+
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "EnvKey123"}, clear=True):
+            self.assertEqual(resolve_api_key({"gemini_api_key": "YOUR_GEMINI_API_KEY_HERE"}), "EnvKey123")
+            self.assertEqual(resolve_api_key({"gemini_api_key": "ConfigWins"}), "ConfigWins")
+
+    def test_parse_sse_chunk(self) -> None:
+        valid = 'data: {"candidates":[{"content":{"parts":[{"text":"Hello "},{"text":"world"}]}}]}'
+        self.assertEqual(parse_sse_chunk(valid), "Hello world")
+        self.assertEqual(parse_sse_chunk("data: [DONE]"), "")
+        self.assertEqual(parse_sse_chunk("event: message"), "")
+        self.assertEqual(parse_sse_chunk("data: {not json"), "")
+        self.assertEqual(parse_sse_chunk(""), "")
+
+    def test_filter_chat_models_prioritizes_fast_models_and_excludes_non_chat(self) -> None:
+        raw = [
+            {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/gemini-3.8-live", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3-pro-image", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.5-transcribe", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.1-pro-preview-customtools", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-helium", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-4-helium", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-4-carbon", "supportedGenerationMethods": ["countTokens"]},
+        ]
+        result = filter_chat_models(raw)
+        self.assertEqual(
+            result,
+            ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-4-helium", "gemini-helium"],
+        )
+
+    def test_drag_capture_disabled_in_popup_and_ui(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        popup_src = (root / "jarvis" / "popup.py").read_text(encoding="utf-8")
+        ui_src = (root / "ui" / "jarvis_popup.html").read_text(encoding="utf-8")
+        self.assertIn("easy_drag=False", popup_src)
+        self.assertNotIn("start_drag", ui_src)
+
+
+class TestWin32Geometry(unittest.TestCase):
+    def test_get_work_area_valid(self) -> None:
+        left, top, right, bottom = get_work_area()
+        self.assertGreater(right, left)
+        self.assertGreater(bottom, top)
+
+    def test_compute_popup_rect_bottom_left_above_taskbar(self) -> None:
+        work_area = (0, 0, 1920, 1032)
+        window_cfg = {
+            "anchor": "bottom_left",
+            "width": 440,
+            "height": 620,
+            "margin_left": 12,
+            "margin_bottom": 12,
+            "dpi_scale_dimensions": False,
+        }
+        x, y, w, h = compute_popup_rect(window_cfg, work_area=work_area)
+        self.assertEqual(x, 12)
+        self.assertEqual(w, 440)
+        self.assertEqual(h, 620)
+        self.assertEqual(y, 1032 - 620 - 12)
+        self.assertLess(y + h, work_area[3])
+
+    def test_compute_popup_rect_bottom_right_dpi_scaled_compact_and_expanded(self) -> None:
+        work_area = (0, 0, 2880, 1704)
+        window_cfg = {
+            "anchor": "bottom_right",
+            "width": 480,
+            "compact_height": 64,
+            "expanded_height": 460,
+            "margin_right": 12,
+            "margin_bottom": 12,
+            "dpi_scale_dimensions": True,
+        }
+        cx, cy, cw, ch = compute_popup_rect(
+            window_cfg, work_area=work_area, height_override=64, dpi_scale=2.0
+        )
+        self.assertEqual((cw, ch), (960, 128))
+        self.assertEqual(cx + cw, 2880 - 24)
+        self.assertEqual(cy + ch, 1704 - 24)
+
+        ex, ey, ew, eh = compute_popup_rect(
+            window_cfg, work_area=work_area, height_override=460, dpi_scale=2.0
+        )
+        self.assertEqual((ew, eh), (960, 920))
+        self.assertEqual(ex + ew, 2880 - 24)
+        self.assertEqual(ey + eh, 1704 - 24)
+        self.assertEqual(ex, cx)
+        self.assertEqual(ey + eh, cy + ch)
+        self.assertLess(ey, cy)
+
+
+class TestChordMatcher(unittest.TestCase):
+    def _base_cfg(self, mode: str = "tap", threshold_ms: int = 300, modifiers=None) -> dict:
+        return {
+            "trigger_mode": mode,
+            "hold_threshold_ms": threshold_ms,
+            "copilot_key": {
+                "enabled": True,
+                "modifiers": modifiers,
+                "vk_code": 134,
+                "scan_code": 110,
+                "suppress_os_default": True,
+            },
+            "fallback_hotkey": {
+                "enabled": True,
+                "modifiers": ["ctrl", "alt"],
+                "vk_code": 71,
+                "suppress_os_default": True,
+            },
+        }
+
+    def test_wildcard_modifiers_match_bare_and_chorded_f23(self) -> None:
+        hits = []
+        matcher = ChordMatcher(
+            self._base_cfg("tap", modifiers=None),
+            lambda: hits.append(1),
+            use_timers=False,
+        )
+        s1, hw1 = matcher.handle_key_event(
+            is_down=True, vk_code=134, scan_code=110, active_mods=frozenset()
+        )
+        self.assertTrue(s1)
+        self.assertFalse(hw1)
+        matcher.handle_key_event(
+            is_down=False, vk_code=134, scan_code=110, active_mods=frozenset()
+        )
+        s2, hw2 = matcher.handle_key_event(
+            is_down=True, vk_code=134, scan_code=110, active_mods=frozenset({"win", "shift"})
+        )
+        self.assertTrue(s2)
+        self.assertFalse(hw2)
+        self.assertEqual(len(hits), 2)
+
+    def test_missed_keyup_recovers_after_stale_timeout(self) -> None:
+        now = [0.0]
+        hits = []
+        matcher = ChordMatcher(
+            self._base_cfg("tap", modifiers=None),
+            lambda: hits.append(1),
+            use_timers=False,
+            clock=lambda: now[0],
+        )
+        matcher.handle_key_event(
+            is_down=True, vk_code=134, scan_code=110, active_mods=frozenset()
+        )
+        self.assertEqual(len(hits), 1)
+        now[0] = 0.2
+        matcher.handle_key_event(
+            is_down=True, vk_code=134, scan_code=110, active_mods=frozenset()
+        )
+        self.assertEqual(len(hits), 1)
+        now[0] = 1.0
+        matcher.handle_key_event(
+            is_down=True, vk_code=134, scan_code=110, active_mods=frozenset()
+        )
+        self.assertEqual(len(hits), 2)
+
+    def test_keyup_clears_held_even_with_different_scan_code(self) -> None:
+        now = [0.0]
+        hits = []
+        matcher = ChordMatcher(
+            self._base_cfg("tap", modifiers=None),
+            lambda: hits.append(1),
+            use_timers=False,
+            clock=lambda: now[0],
+        )
+        matcher.handle_key_event(
+            is_down=True, vk_code=134, scan_code=110, active_mods=frozenset()
+        )
+        self.assertEqual(len(hits), 1)
+        now[0] = 0.05
+        matcher.handle_key_event(
+            is_down=False, vk_code=134, scan_code=99, active_mods=frozenset()
+        )
+        now[0] = 0.10
+        matcher.handle_key_event(
+            is_down=True, vk_code=134, scan_code=110, active_mods=frozenset()
+        )
+        self.assertEqual(len(hits), 2)
+
+    def test_tap_mode_triggers_once_and_ignores_repeats(self) -> None:
+        hits = []
+        matcher = ChordMatcher(
+            self._base_cfg("tap", modifiers=["win", "shift"]),
+            lambda: hits.append(1),
+            use_timers=False,
+        )
+        suppress, has_win = matcher.handle_key_event(
+            is_down=True,
+            vk_code=134,
+            scan_code=110,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        self.assertTrue(suppress)
+        self.assertTrue(has_win)
+        self.assertEqual(len(hits), 1)
+
+        matcher.handle_key_event(
+            is_down=True,
+            vk_code=134,
+            scan_code=110,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        self.assertEqual(len(hits), 1)
+
+        suppress_up, _ = matcher.handle_key_event(
+            is_down=False,
+            vk_code=134,
+            scan_code=110,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        self.assertTrue(suppress_up)
+
+        matcher.handle_key_event(
+            is_down=True,
+            vk_code=134,
+            scan_code=110,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        self.assertEqual(len(hits), 2)
+
+    def test_scan_code_mismatch_ignored(self) -> None:
+        hits = []
+        matcher = ChordMatcher(
+            self._base_cfg("tap", modifiers=["win", "shift"]),
+            lambda: hits.append(1),
+            use_timers=False,
+        )
+        suppress, _ = matcher.handle_key_event(
+            is_down=True,
+            vk_code=134,
+            scan_code=99,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        self.assertFalse(suppress)
+        self.assertEqual(len(hits), 0)
+
+    def test_fallback_hotkey_matches(self) -> None:
+        hits = []
+        matcher = ChordMatcher(
+            self._base_cfg("tap", modifiers=["win", "shift"]),
+            lambda: hits.append(1),
+            use_timers=False,
+        )
+        suppress, has_win = matcher.handle_key_event(
+            is_down=True,
+            vk_code=71,
+            scan_code=34,
+            active_mods=frozenset({"ctrl", "alt"}),
+        )
+        self.assertTrue(suppress)
+        self.assertFalse(has_win)
+        self.assertEqual(len(hits), 1)
+
+    def test_hold_mode_ignores_short_tap_and_triggers_long_hold(self) -> None:
+        now = [0.0]
+        hits = []
+        matcher = ChordMatcher(
+            self._base_cfg("hold", threshold_ms=300, modifiers=["win", "shift"]),
+            lambda: hits.append(1),
+            use_timers=False,
+            clock=lambda: now[0],
+        )
+        matcher.handle_key_event(
+            is_down=True,
+            vk_code=134,
+            scan_code=110,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        now[0] = 0.100
+        matcher.handle_key_event(
+            is_down=False,
+            vk_code=134,
+            scan_code=110,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        self.assertEqual(len(hits), 0)
+
+        now[0] = 1.000
+        matcher.handle_key_event(
+            is_down=True,
+            vk_code=134,
+            scan_code=110,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        now[0] = 1.350
+        matcher.handle_key_event(
+            is_down=False,
+            vk_code=134,
+            scan_code=110,
+            active_mods=frozenset({"win", "shift"}),
+        )
+        self.assertEqual(len(hits), 1)
+
+
+class TestTrayIcon(unittest.TestCase):
+    def test_create_tray_icon_image(self) -> None:
+        img = create_tray_icon_image(64)
+        self.assertIsInstance(img, Image.Image)
+        self.assertEqual(img.size, (64, 64))
+        self.assertEqual(img.mode, "RGBA")
+
+
+if __name__ == "__main__":
+    unittest.main()
